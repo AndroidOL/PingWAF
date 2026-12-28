@@ -10,6 +10,8 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+## [PingWAF 0.33.41] — 2026-12-28
+
 ### Added
 
 - **Unified authentication portal.** A single portal domain can now front the
@@ -28,9 +30,10 @@ verbatim for reference and attribution, and is not maintained here.
 
 - **Long-lived gRPC streams stay alive behind L7 proxies.** `Heartbeat` and
   `TunnelControl` now answer each client heartbeat with a small
-  `ServerKeepalive` frame (plus a 20s idle timer), and the gRPC server sends
-  HTTP/2 keepalive PINGs. A Kong-style `read_timeout` no longer resets the
-  stream and makes agents reconnect. `PINGWAF_GRPC_TRUSTED_PROXIES` lets a
+  `ServerKeepalive` frame (`Heartbeat` also sends an idle one every 20s), and
+  the gRPC server sends HTTP/2 keepalive PINGs. A Kong-style `read_timeout`
+  no longer resets the stream and makes agents reconnect.
+  `PINGWAF_GRPC_TRUSTED_PROXIES` lets a
   configured gRPC gateway supply the real client address through
   `X-Forwarded-For` for the agent's Connection source; untrusted peers
   cannot influence it. Fixes issue #174.

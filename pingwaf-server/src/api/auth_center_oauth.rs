@@ -1205,10 +1205,29 @@ async fn finish_login_flow(
             return internal_error();
         },
     };
-    // Lock order matches the admin update transactions: settings -> provider
-    // -> binding -> flow, so config changes and code issuance serialize.
+    // Lock consumer configuration first (shared) so the order matches site
+    // deletion (site -> binding/flow) and cannot deadlock with it.
+    if let Err(response) = validate_consumer_redirect(
+        state,
+        &txn,
+        binding,
+        &flow.redirect_uri,
+    )
+    .await
+    {
+        if response.status() == StatusCode::INTERNAL_SERVER_ERROR {
+            return response;
+        }
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "Consumer redirect_uri is no longer valid",
+        );
+    }
+    // Lock order: consumer config -> settings (shared) -> provider -> binding
+    // -> flow, so admin updates and code issuance serialize without blocking
+    // unrelated logins on the singleton settings row.
     let current_settings = match auth_center_setting::Entity::find_by_id(1)
-        .lock_exclusive()
+        .lock_shared()
         .one(&txn)
         .await
     {
@@ -1280,22 +1299,6 @@ async fn finish_login_flow(
         || current_flow.binding_version != current_binding.config_version
     {
         return login_state_invalid();
-    }
-    if let Err(response) = validate_consumer_redirect(
-        state,
-        &txn,
-        &current_binding,
-        &current_flow.redirect_uri,
-    )
-    .await
-    {
-        if response.status() == StatusCode::INTERNAL_SERVER_ERROR {
-            return response;
-        }
-        return text_response(
-            StatusCode::BAD_REQUEST,
-            "Consumer redirect_uri is no longer valid",
-        );
     }
     if let Err(err) =
         auth_center_flow::Entity::delete_by_id(current_flow.state_hash.clone())
@@ -1810,7 +1813,7 @@ async fn token(
         },
     };
     let locked_settings = match auth_center_setting::Entity::find_by_id(1)
-        .lock_exclusive()
+        .lock_shared()
         .one(&txn)
         .await
     {

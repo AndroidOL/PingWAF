@@ -559,8 +559,30 @@ mod tests {
         assert!(addrs.iter().all(|addr| addr.ip().is_loopback()));
     }
 
+    #[test]
+    fn http_client_ignores_system_proxy_environment() {
+        // Environment variables are process-global; run the actual assertions
+        // in a child test process so parallel tests in this binary never see
+        // the temporary proxy environment.
+        let exe = std::env::current_exe().expect("current test executable");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "net_policy::tests::http_client_ignores_system_proxy_environment_isolated",
+                "--nocapture",
+            ])
+            .status()
+            .expect("run isolated proxy test process");
+        assert!(
+            status.success(),
+            "isolated proxy environment test failed"
+        );
+    }
+
     #[tokio::test]
-    async fn http_client_ignores_system_proxy_environment() {
+    #[ignore = "invoked in an isolated subprocess by http_client_ignores_system_proxy_environment"]
+    async fn http_client_ignores_system_proxy_environment_isolated() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

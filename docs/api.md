@@ -7379,7 +7379,13 @@ registry entries at this revision and future assignments may require updating.
 RFC 1918, loopback, CGNAT and IPv6 ULA remain opt-in private ranges. NAT64
 addresses (`64:ff9b::/96` and `64:ff9b:1::/48`) are decoded per RFC 6052 and
 checked as their embedded IPv4 address (metadata remains blocked, private IPv4
-needs opt-in, invalid embeddings fail closed).
+needs opt-in, invalid embeddings fail closed). The shared OIDC client used by
+this platform, Console OIDC and the legacy unified-auth external OIDC path also
+ignores environment HTTP proxies (`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`, in
+either case), so external identity providers must be directly reachable; for
+ID-token verification, a token `kid` must match exactly when present, JWKs whose
+`use` / `key_ops` / `alg` are incompatible are rejected, and a `kid`-less token
+is accepted only when the JWKS contains exactly one usable signing key.
 
 The authentication-center tables (`auth_center_settings`, `auth_providers`,
 `auth_provider_bindings`, `auth_binding_secrets`, `auth_center_flows`,
@@ -7387,8 +7393,10 @@ The authentication-center tables (`auth_center_settings`, `auth_providers`,
 or `config-backups` upload/restore in this release; those operations leave them
 untouched. Back them up through PostgreSQL-level backups instead. Short-lived
 flow and code rows hold PKCE state, nonces and filtered identity claims in
-plaintext for their TTL; they are removed on expiry/consumption, and database
-read access and backups should be protected accordingly.
+plaintext for their TTL; flows are deleted transactionally when consumed or by
+the expiry cleanup, while consumed authorization codes are marked `used_at` and
+removed by the expiry cleanup, so database read access and backups should be
+protected accordingly.
 
 #### Scope and boundaries
 

@@ -7371,8 +7371,12 @@ the same transaction. Changing the
 platform `public_url` or enabled state invalidates all unfinished login flows
 and issued authorization codes in the same transaction; changing a provider,
 binding or binding secret increments its version and invalidates the affected
-bindings' unfinished flows and issued authorization codes. A stale flow or code
-can therefore not complete against the old configuration, including callbacks
+bindings' unfinished flows and issued authorization codes. Management updates
+lock the target settings/provider/binding row with `FOR UPDATE` before reading
+and merging the submitted fields inside the transaction, derive the new version
+from the locked row (failing explicitly on version overflow) and invalidate the
+affected flow/code rows in that same transaction. A stale flow or code can
+therefore not complete against the old configuration, including callbacks
 already in flight; the consumer simply restarts login.
 
 #### Cluster deployment and security notes

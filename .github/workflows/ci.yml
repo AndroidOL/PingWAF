@@ -223,6 +223,73 @@ jobs:
       - name: Test (workspace doc tests, rustls backend)
         run: cargo test --locked --workspace --no-default-features --features=tls-rustls,full --doc
 
+  # The authentication-core database paths are exercised against real
+  # PostgreSQL only by `#[ignore]` integration tests. Run the auth-center and
+  # legacy unified-auth suites here so schema, transaction and callback
+  # consistency changes are verified in CI rather than only in local scripts.
+  postgres:
+    name: PostgreSQL integration tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: pingwaf
+          POSTGRES_PASSWORD: pingwaf_test
+          POSTGRES_DB: pingwaf_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pingwaf -d pingwaf_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PROTOC: /usr/bin/protoc
+      PINGWAF_TEST_DATABASE_URL: postgres://pingwaf:pingwaf_test@127.0.0.1:5432/pingwaf_test
+      PINGWAF_TEST_DB_URL: postgres://pingwaf:pingwaf_test@127.0.0.1:5432/pingwaf_test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # SYNC: keep this list in lockstep with Dockerfile / release.yml
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler \
+            libprotobuf-dev \
+            cmake \
+            libclang-dev \
+            pkg-config \
+            libssl-dev \
+            nasm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: postgres
+
+      - name: Ensure embedded frontend directory exists
+        run: mkdir -p web/dist
+
+      - name: Test auth-center management API (PostgreSQL)
+        run: cargo test --locked --no-default-features --features=tls-rustls,full --lib api::auth_center::tests::settings_providers_and_bindings_round_trip_with_masked_secrets -- --ignored --nocapture
+
+      - name: Test auth-center OIDC facade (PostgreSQL)
+        run: cargo test --locked --no-default-features --features=tls-rustls,full --test auth_center_oidc_e2e -- --ignored --nocapture
+
+      - name: Test unified-auth portal (PostgreSQL)
+        run: |
+          cargo test --locked --no-default-features --features=tls-rustls,full --lib api::unified_auth::settings::tests::disable_conflict_and_unified_site_ids_follow_enabled_oidc_capable_gates -- --ignored --nocapture
+          cargo test --locked --no-default-features --features=tls-rustls,full --test unified_auth_e2e -- --ignored --nocapture
+
   web:
     name: Web (lint / build)
     needs: changes

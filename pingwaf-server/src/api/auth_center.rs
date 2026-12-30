@@ -44,6 +44,15 @@ fn empty_object() -> Value {
     json!({})
 }
 
+fn bump_config_version(current: i64) -> Result<i64, ApiError> {
+    current.checked_add(1).ok_or_else(|| {
+        ApiError::Internal(
+            "unified authentication platform configuration version limit reached"
+                .to_string(),
+        )
+    })
+}
+
 /// Routes contributed to `/api/v1`.
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -192,8 +201,10 @@ async fn update_settings(
     _admin: AdminUser,
     Json(payload): Json<UpdateSettingsRequest>,
 ) -> Result<Json<SettingsView>, ApiError> {
+    let txn = state.db.begin().await?;
     let raw_existing = auth_center_setting::Entity::find_by_id(1)
-        .one(&state.db)
+        .lock_exclusive()
+        .one(&txn)
         .await?;
     let current = match raw_existing.as_ref() {
         Some(row) => decrypt_settings_row(row.clone())?,
@@ -259,56 +270,46 @@ async fn update_settings(
         ));
     };
     let now = Utc::now();
-    // Changing the public origin (or enabling/disabling the platform) makes
-    // every in-flight flow and issued code stale: callback/token would use the
-    // new origin or the old browser page would post to a different Origin.
-    // Persist the settings update and invalidation in one transaction.
     let settings_changed = public_url != current.public_url
         || enabled != current.enabled
         || material_changed;
     let next_config_version = if settings_changed {
-        current.config_version.saturating_add(1)
+        bump_config_version(current.config_version)?
     } else {
         current.config_version.max(1)
     };
-    let txn = state.db.begin().await?;
-    let write_result = async move {
-        let row = if let Some(existing) = raw_existing {
-            let mut active: auth_center_setting::ActiveModel = existing.into();
-            active.enabled = Set(enabled);
-            active.public_url = Set(public_url);
-            active.master_secret = Set(stored_master_secret);
-            active.private_key_der_b64 = Set(stored_private_key);
-            active.jwk_x = Set(material.jwk_x);
-            active.jwk_y = Set(material.jwk_y);
-            active.kid = Set(material.kid);
-            active.config_version = Set(next_config_version);
-            active.updated_at = Set(now);
-            active.update(&txn).await?
-        } else {
-            let insert = auth_center_setting::ActiveModel {
-                id: Set(1),
-                enabled: Set(enabled),
-                public_url: Set(public_url),
-                master_secret: Set(stored_master_secret),
-                private_key_der_b64: Set(stored_private_key),
-                jwk_x: Set(material.jwk_x),
-                jwk_y: Set(material.jwk_y),
-                kid: Set(material.kid),
-                config_version: Set(1),
-                updated_at: Set(now),
-            };
-            insert.insert(&txn).await?
+    let row = if let Some(existing) = raw_existing {
+        let mut active: auth_center_setting::ActiveModel = existing.into();
+        active.enabled = Set(enabled);
+        active.public_url = Set(public_url);
+        active.master_secret = Set(stored_master_secret);
+        active.private_key_der_b64 = Set(stored_private_key);
+        active.jwk_x = Set(material.jwk_x);
+        active.jwk_y = Set(material.jwk_y);
+        active.kid = Set(material.kid);
+        active.config_version = Set(next_config_version);
+        active.updated_at = Set(now);
+        active.update(&txn).await?
+    } else {
+        let insert = auth_center_setting::ActiveModel {
+            id: Set(1),
+            enabled: Set(enabled),
+            public_url: Set(public_url),
+            master_secret: Set(stored_master_secret),
+            private_key_der_b64: Set(stored_private_key),
+            jwk_x: Set(material.jwk_x),
+            jwk_y: Set(material.jwk_y),
+            kid: Set(material.kid),
+            config_version: Set(1),
+            updated_at: Set(now),
         };
-        if settings_changed {
-            auth_center_flow::Entity::delete_many().exec(&txn).await?;
-            auth_center_code::Entity::delete_many().exec(&txn).await?;
-        }
-        txn.commit().await?;
-        Ok::<_, sea_orm::DbErr>(row)
+        insert.insert(&txn).await?
+    };
+    if settings_changed {
+        auth_center_flow::Entity::delete_many().exec(&txn).await?;
+        auth_center_code::Entity::delete_many().exec(&txn).await?;
     }
-    .await;
-    let row = write_result?;
+    txn.commit().await?;
     let listener_running = state.auth_center_runtime.is_running().await;
     Ok(Json(settings_view(&row, listener_running)))
 }
@@ -555,7 +556,12 @@ async fn update_provider(
     Json(payload): Json<UpdateProviderRequest>,
 ) -> Result<Json<ProviderView>, ApiError> {
     let id = parse_uuid(&provider_id, "provider id")?;
-    let row = load_provider(&state, id).await?;
+    let txn = state.db.begin().await?;
+    let row = auth_provider::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("provider not found".to_string()))?;
     if let Some(kind) = payload.kind.as_deref() {
         if !kind.trim().eq_ignore_ascii_case(&row.kind) {
             return Err(ApiError::BadRequest(
@@ -571,7 +577,7 @@ async fn update_provider(
     if name != row.name
         && auth_provider::Entity::find()
             .filter(auth_provider::Column::Name.eq(name.as_str()))
-            .one(&state.db)
+            .one(&txn)
             .await?
             .is_some()
     {
@@ -586,14 +592,13 @@ async fn update_provider(
         None => row.config.clone(),
     };
     let enabled = payload.enabled.unwrap_or(row.enabled);
-    let next_config_version = row.config_version.saturating_add(1);
+    let next_config_version = bump_config_version(row.config_version)?;
     let mut active: auth_provider::ActiveModel = row.into();
     active.name = Set(name.clone());
     active.enabled = Set(enabled);
     active.config = Set(config);
     active.config_version = Set(next_config_version);
     active.updated_at = Set(Utc::now());
-    let txn = state.db.begin().await?;
     let updated = active.update(&txn).await?;
     let affected: Vec<Uuid> = auth_provider_binding::Entity::find()
         .filter(auth_provider_binding::Column::ProviderId.eq(updated.id))
@@ -819,8 +824,8 @@ fn merge_binding_secrets(
     Ok(merged)
 }
 
-async fn load_binding_secrets(
-    db: &DatabaseConnection,
+async fn load_binding_secrets<C: ConnectionTrait>(
+    db: &C,
     binding_id: Uuid,
 ) -> Result<BTreeMap<String, String>, ApiError> {
     let rows = auth_binding_secret::Entity::find()
@@ -1098,10 +1103,31 @@ async fn update_binding(
     Json(payload): Json<UpdateBindingRequest>,
 ) -> Result<Json<BindingView>, ApiError> {
     let id = parse_uuid(&binding_id, "binding id")?;
-    let row = load_binding(&state, id).await?;
-    let provider = load_provider(&state, row.provider_id).await?;
-    let plugin = provider_plugin(&provider.kind)?;
-    let existing = load_binding_secrets(&state.db, id).await?;
+    let txn = state.db.begin().await?;
+    let preview = auth_provider_binding::Entity::find_by_id(id)
+        .one(&txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("binding not found".to_string()))?;
+    let locked_provider =
+        auth_provider::Entity::find_by_id(preview.provider_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| {
+                ApiError::NotFound("provider not found".to_string())
+            })?;
+    let row = auth_provider_binding::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("binding not found".to_string()))?;
+    if row.provider_id != locked_provider.id {
+        return Err(ApiError::Internal(
+            "binding provider changed during update".to_string(),
+        ));
+    }
+    let plugin = provider_plugin(&locked_provider.kind)?;
+    let existing = load_binding_secrets(&txn, id).await?;
     let merged_secrets =
         merge_binding_secrets(plugin, &payload.secrets, &existing, false)?;
     let config = match payload.config {
@@ -1112,24 +1138,13 @@ async fn update_binding(
         .validate_binding_config(&config, &merged_secrets)
         .map_err(ApiError::BadRequest)?;
     let enabled = payload.enabled.unwrap_or(row.enabled);
-    if enabled && !provider.enabled {
-        return Err(ApiError::BadRequest(
-            "cannot enable a binding for a disabled provider".to_string(),
-        ));
-    }
-    let now = Utc::now();
-    let next_config_version = row.config_version.saturating_add(1);
-    let txn = state.db.begin().await?;
-    let locked_provider = auth_provider::Entity::find_by_id(provider.id)
-        .lock_exclusive()
-        .one(&txn)
-        .await?
-        .ok_or_else(|| ApiError::NotFound("provider not found".to_string()))?;
     if enabled && !locked_provider.enabled {
         return Err(ApiError::BadRequest(
             "cannot enable a binding for a disabled provider".to_string(),
         ));
     }
+    let next_config_version = bump_config_version(row.config_version)?;
+    let now = Utc::now();
     let mut active: auth_provider_binding::ActiveModel = row.into();
     active.enabled = Set(enabled);
     active.config = Set(config);
@@ -1292,6 +1307,12 @@ mod tests {
 
     fn oidc() -> &'static dyn crate::auth_center::AuthProviderPlugin {
         plugin_for("oidc").unwrap()
+    }
+
+    #[test]
+    fn config_version_increment_reports_overflow() {
+        assert_eq!(bump_config_version(1).unwrap(), 2);
+        assert!(bump_config_version(i64::MAX).is_err());
     }
 
     #[test]

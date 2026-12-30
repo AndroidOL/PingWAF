@@ -24,7 +24,9 @@ use jsonwebtoken::{
     Validation,
 };
 use pingwaf_server::api::auth_center_oauth::oauth_router;
+use pingwaf_server::api::build_router;
 use pingwaf_server::api::state::AppState;
+use pingwaf_server::auth::create_token;
 use pingwaf_server::auth_center::runtime;
 use pingwaf_server::auth_center::settings::{ensure_material, MaterialInput};
 use pingwaf_server::config::ServerConfig;
@@ -37,7 +39,7 @@ use pingwaf_server::models::{
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, Database,
-    DatabaseConnection, EntityTrait, QueryFilter, Set,
+    DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait,
 };
 use sea_orm_migration::MigratorTrait;
 use serde_json::{json, Value};
@@ -157,6 +159,66 @@ async fn request(
         .await
         .unwrap();
     (status, headers, bytes.to_vec())
+}
+
+async fn management_request(
+    app: &Router,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let builder = Request::builder()
+        .method(method)
+        .uri(format!("/api/v1{path}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let request = match body {
+        Some(body) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap(),
+        None => builder.body(axum::body::Body::empty()).unwrap(),
+    };
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, headers, bytes.to_vec())
+}
+
+async fn concurrent_management_update(
+    db: &DatabaseConnection,
+    app: &Router,
+    token: &str,
+    lock_sql: &str,
+    method: Method,
+    path: &str,
+    body: Value,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let tx = db.begin().await.unwrap();
+    tx.execute_unprepared(lock_sql).await.unwrap();
+    let app = app.clone();
+    let token = token.to_string();
+    let path = path.to_string();
+    let mut handle = tokio::spawn(async move {
+        management_request(&app, &token, method, &path, Some(body)).await
+    });
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            &mut handle
+        )
+        .await
+        .is_err(),
+        "management update must wait for the locked row"
+    );
+    tx.commit().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 fn parse_cookie_header(headers: &HeaderMap) -> String {
@@ -1029,6 +1091,206 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
         "site deletion must remove issued authorization codes"
     );
 
+    // Management API updates read and merge inside a transaction while
+    // holding the row lock, so a concurrent disable cannot be overwritten by
+    // an unrelated field update.
+    let admin_id = Uuid::new_v4();
+    let admin_email = format!("auth-center-admin-{tag}@example.com");
+    user::ActiveModel {
+        id: Set(admin_id),
+        email: Set(admin_email.clone()),
+        password_hash: Set("not-a-real-hash".to_string()),
+        auth_source: Set("local".to_string()),
+        break_glass: Set(false),
+        name: Set(Some("Auth Center Admin".to_string())),
+        role: Set("admin".to_string()),
+        disabled: Set(false),
+        must_change_password: Set(false),
+        token_version: Set(0),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let admin_token = create_token(
+        admin_id,
+        &admin_email,
+        "admin",
+        0,
+        &state.config.jwt_secret,
+        1,
+    )
+    .unwrap();
+    let management_app = build_router(state.clone());
+    let (status, _, body) = management_request(
+        &management_app,
+        &admin_token,
+        Method::POST,
+        "/auth-center/providers",
+        Some(json!({
+            "name": format!("race-provider-{tag}"),
+            "kind": "oidc",
+            "enabled": true,
+            "config": {"issuer": "https://idp.example.com"}
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "create race provider failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let race_provider: Value = serde_json::from_slice(&body).unwrap();
+    let race_provider_id =
+        Uuid::parse_str(race_provider["id"].as_str().unwrap()).unwrap();
+    let (status, _, body) = management_request(
+        &management_app,
+        &admin_token,
+        Method::POST,
+        "/auth-center/bindings",
+        Some(json!({
+            "provider_id": race_provider_id.to_string(),
+            "consumer_kind": "console",
+            "enabled": true,
+            "config": {"client_id": "race-client"},
+            "secrets": {}
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "create race binding failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let race_binding: Value = serde_json::from_slice(&body).unwrap();
+    let race_binding_id =
+        Uuid::parse_str(race_binding["id"].as_str().unwrap()).unwrap();
+
+    let (status, _, body) = concurrent_management_update(
+        &db,
+        &management_app,
+        &admin_token,
+        &format!(
+            "UPDATE auth_providers SET enabled = false, config_version = config_version + 1 WHERE id = '{}'",
+            race_provider_id
+        ),
+        Method::PUT,
+        &format!("/auth-center/providers/{race_provider_id}"),
+        json!({"name": format!("race-renamed-{tag}")}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "provider update failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let provider_after: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        provider_after["enabled"], false,
+        "provider update must preserve concurrent disable"
+    );
+    assert_eq!(provider_after["name"], format!("race-renamed-{tag}"));
+    assert!(
+        !auth_provider::Entity::find_by_id(race_provider_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+
+    let (status, _, body) = management_request(
+        &management_app,
+        &admin_token,
+        Method::PUT,
+        &format!("/auth-center/providers/{race_provider_id}"),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "re-enable provider failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let (status, _, body) = concurrent_management_update(
+        &db,
+        &management_app,
+        &admin_token,
+        &format!(
+            "UPDATE auth_provider_bindings SET enabled = false, config_version = config_version + 1 WHERE id = '{}'",
+            race_binding_id
+        ),
+        Method::PUT,
+        &format!("/auth-center/bindings/{race_binding_id}"),
+        json!({"config": {"client_id": "race-client-renamed"}}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "binding update failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let binding_after: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        binding_after["enabled"], false,
+        "binding update must preserve concurrent disable"
+    );
+    assert_eq!(binding_after["config"]["client_id"], "race-client-renamed");
+    assert!(
+        !auth_provider_binding::Entity::find_by_id(race_binding_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+
+    let (status, _, body) = concurrent_management_update(
+        &db,
+        &management_app,
+        &admin_token,
+        "UPDATE auth_center_settings SET enabled = false, config_version = config_version + 1 WHERE id = 1",
+        Method::PUT,
+        "/auth-center/settings",
+        json!({"public_url": "https://auth.example.com"}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "settings update failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let settings_after: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        settings_after["enabled"], false,
+        "settings update must preserve concurrent disable"
+    );
+    let (status, _, body) = management_request(
+        &management_app,
+        &admin_token,
+        Method::PUT,
+        "/auth-center/settings",
+        Some(json!({
+            "enabled": true,
+            "public_url": "https://auth.example.com"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "re-enable settings failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+
     // Missing signing material must fail closed instead of advertising an
     // unusable key/issuer.
     let mut active: auth_center_setting::ActiveModel =
@@ -1054,7 +1316,14 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
     let _ = auth_provider_binding::Entity::delete_by_id(site_binding.id)
         .exec(&db)
         .await;
+    let _ = auth_provider_binding::Entity::delete_by_id(race_binding_id)
+        .exec(&db)
+        .await;
+    let _ = auth_provider::Entity::delete_by_id(race_provider_id)
+        .exec(&db)
+        .await;
     let _ = user::Entity::delete_by_id(site_user.id).exec(&db).await;
+    let _ = user::Entity::delete_by_id(admin_id).exec(&db).await;
     let _ = auth_provider_binding::Entity::delete_by_id(binding.id)
         .exec(&db)
         .await;

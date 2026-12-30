@@ -2341,8 +2341,6 @@
       "oidcProviderSecretStored": "A secret is stored — leave empty to keep it, or type a new one.",
       "oidcProviderScopes": "Extra scopes",
       "oidcProviderScopesHint": "Beyond 'openid', space separated. Usually 'email profile'.",
-      "oidcProviderAllowPrivate": "Allow private network",
-      "oidcProviderAllowPrivateHint": "Required for an internal IdP; link-local and cloud metadata addresses stay blocked.",
       "oidcProviderEnabled": "Available to sites",
       "oidcProviderEnabledHint": "A disabled provider cannot be chosen, and sites already using it stop enforcing the gate.",
       "oidcProviderDisabled": "Disabled",

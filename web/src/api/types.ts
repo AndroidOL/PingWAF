@@ -3158,8 +3158,6 @@ export interface OidcProvider {
   name: string
   /** A disabled provider cannot be selected by a site. */
   enabled: boolean
-  /** Explicit opt-in for reaching private-network IdPs from the portal. */
-  allow_private_network: boolean
   /** Absolute http(s) URL, no trailing slash. */
   issuer: string
   client_id: string
@@ -3177,7 +3175,6 @@ export interface OidcProvider {
 export interface CreateOidcProviderRequest {
   name: string
   enabled?: boolean
-  allow_private_network?: boolean
   issuer: string
   client_id: string
   client_secret?: string

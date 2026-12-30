@@ -18,7 +18,8 @@ use crate::auth::oidc::{self, OidcClientConfig};
 use crate::models::{oidc_provider, visitor_auth_state};
 
 use super::settings::{
-    is_loopback_host, load_enabled_settings, PortalSettings,
+    is_loopback_host, load_enabled_settings, redirect_uri_transport_ok,
+    PortalSettings,
 };
 use super::web::{
     cookie_value, create_session_cookie, external_state_cookie,
@@ -39,24 +40,34 @@ struct ExternalOidcState {
     next: String,
 }
 
+fn validate_portal_idp_endpoints(
+    discovery: &oidc::Discovery,
+) -> Result<(), String> {
+    for (name, raw) in [
+        ("authorization_endpoint", &discovery.authorization_endpoint),
+        ("token_endpoint", &discovery.token_endpoint),
+        ("jwks_uri", &discovery.jwks_uri),
+    ] {
+        let parsed = url::Url::parse(raw)
+            .map_err(|_| format!("OIDC {name} is not a valid URL"))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(format!("OIDC {name} must not include credentials"));
+        }
+        if !redirect_uri_transport_ok(&parsed) {
+            return Err(format!(
+                "OIDC {name} must use HTTPS (HTTP is only allowed for loopback)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn is_loopback_http_url(raw: &str) -> bool {
     url::Url::parse(raw)
         .ok()
         .filter(|url| url.scheme() == "http")
         .and_then(|url| url.host_str().map(str::to_string))
         .is_some_and(|host| is_loopback_host(&host))
-}
-
-fn external_provider_client_config(
-    provider: &oidc_provider::Model,
-) -> OidcClientConfig {
-    OidcClientConfig {
-        issuer: provider.issuer.clone(),
-        client_id: provider.client_id.clone(),
-        client_secret: provider.client_secret.clone(),
-        allow_insecure_http: is_loopback_http_url(&provider.issuer),
-        allow_private_network: provider.allow_private_network,
-    }
 }
 
 pub(super) async fn load_external_provider(
@@ -103,7 +114,13 @@ pub(super) async fn external_oidc_start(
             );
         },
     };
-    let config = external_provider_client_config(&provider);
+    let config = OidcClientConfig {
+        issuer: provider.issuer.clone(),
+        client_id: provider.client_id.clone(),
+        client_secret: provider.client_secret.clone(),
+        allow_insecure_http: is_loopback_http_url(&provider.issuer),
+        allow_private_network: true,
+    };
     let discovery = match oidc::discover_config(&config).await {
         Ok(discovery) => discovery,
         Err(err) => {
@@ -114,6 +131,10 @@ pub(super) async fn external_oidc_start(
             );
         },
     };
+    if let Err(message) = validate_portal_idp_endpoints(&discovery) {
+        tracing::warn!(%message, "unified auth external OIDC endpoints rejected");
+        return text_response(StatusCode::BAD_GATEWAY, &message);
+    }
     let mut url = match url::Url::parse(&discovery.authorization_endpoint) {
         Ok(url) => url,
         Err(_) => {
@@ -322,7 +343,13 @@ async fn external_oidc_callback_inner(
             );
         },
     };
-    let config = external_provider_client_config(&provider);
+    let config = OidcClientConfig {
+        issuer: provider.issuer.clone(),
+        client_id: provider.client_id.clone(),
+        client_secret: provider.client_secret.clone(),
+        allow_insecure_http: is_loopback_http_url(&provider.issuer),
+        allow_private_network: true,
+    };
     let discovery = match oidc::discover_config(&config).await {
         Ok(discovery) => discovery,
         Err(_) => {
@@ -332,6 +359,10 @@ async fn external_oidc_callback_inner(
             )
         },
     };
+    if let Err(message) = validate_portal_idp_endpoints(&discovery) {
+        tracing::warn!(%message, "unified auth external OIDC endpoints rejected");
+        return text_response(StatusCode::BAD_GATEWAY, &message);
+    }
     let redirect_uri = format!("{}/login/oidc/callback", settings.issuer());
     let tokens = match oidc::exchange_code_config(
         &config,
@@ -351,18 +382,18 @@ async fn external_oidc_callback_inner(
     let Some(id_token) = tokens.get("id_token").and_then(Value::as_str) else {
         return text_response(StatusCode::BAD_GATEWAY, "No ID token returned");
     };
-    let jwks = match oidc::fetch_jwks(
-        &discovery,
-        config.allow_private_network,
-        config.allow_insecure_http,
-    )
-    .await
-    {
-        Ok(jwks) => jwks,
-        Err(_) => {
-            return text_response(StatusCode::BAD_GATEWAY, "JWKS fetch failed")
-        },
-    };
+    let jwks =
+        match oidc::fetch_jwks(&discovery, true, config.allow_insecure_http)
+            .await
+        {
+            Ok(jwks) => jwks,
+            Err(_) => {
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "JWKS fetch failed",
+                )
+            },
+        };
     let claims = match oidc::validate_id_token_config(
         &config,
         &jwks,
@@ -434,27 +465,21 @@ async fn external_oidc_callback_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::oidc;
 
     #[test]
-    fn external_provider_config_uses_explicit_private_network_opt_in() {
-        let mut provider = oidc_provider::Model {
-            id: Uuid::new_v4(),
-            name: "external".to_string(),
-            enabled: true,
-            allow_private_network: false,
-            issuer: "https://idp.example.com".to_string(),
-            client_id: "client".to_string(),
-            client_secret: "secret".to_string(),
-            scopes: serde_json::json!(["openid"]),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+    fn external_idp_endpoints_require_https_or_loopback_http() {
+        let mut discovery = oidc::Discovery {
+            issuer: "http://127.0.0.1:18082".to_string(),
+            authorization_endpoint: "http://127.0.0.1:18082/authorize".into(),
+            token_endpoint: "http://127.0.0.1:18082/token".into(),
+            jwks_uri: "http://127.0.0.1:18082/jwks".into(),
+            end_session_endpoint: None,
         };
-        assert!(
-            !external_provider_client_config(&provider).allow_private_network
-        );
-        provider.allow_private_network = true;
-        assert!(
-            external_provider_client_config(&provider).allow_private_network
-        );
+        assert!(validate_portal_idp_endpoints(&discovery).is_ok());
+        discovery.token_endpoint = "http://idp.example.com/token".into();
+        assert!(validate_portal_idp_endpoints(&discovery).is_err());
+        discovery.token_endpoint = "https://idp.example.com/token".into();
+        assert!(validate_portal_idp_endpoints(&discovery).is_ok());
     }
 }

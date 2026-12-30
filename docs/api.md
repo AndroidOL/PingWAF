@@ -4814,7 +4814,6 @@ can show what a delete or a disable would affect before it is attempted.
 **Response (200):**
 ```json
 [ { "id": "uuid", "name": "keycloak", "enabled": true,
-    "allow_private_network": false,
     "issuer": "https://idp.example.com/realms/main",
     "client_id": "pingap", "client_secret": "***",
     "scopes": ["openid", "email", "profile"],
@@ -4843,22 +4842,13 @@ discovery URL is built by appending `/.well-known/openid-configuration`);
 `client_id` is 1–255 characters; `client_secret` is optional, at most 1024
 characters; `scopes` (optional) are deduplicated with `openid` forced first,
 at most 32 entries of at most 128 characters without whitespace. `enabled`
-defaults to `true`. `allow_private_network` defaults to `false`; existing
-providers are backfilled with `true` by migration `000132` so upgrades keep
-their previously unconditional private-network access explicit. Private-network
-access is applied consistently to discovery, token exchange and JWKS; link-local
-and cloud metadata endpoints stay blocked even when it is enabled. `issuer`
-address literals require `allow_private_network` when private, and the shared
-OIDC client validates the configured issuer plus every discovery endpoint
-(authorization, token, JWKS) with the same policy before connecting, in addition
-to the connection-time DNS resolver validation and IP pinning.
+defaults to `true`.
 
 **Request:**
 ```json
 {
   "name": "keycloak",
   "enabled": true,
-  "allow_private_network": false,
   "issuer": "https://idp.example.com/realms/main/",
   "client_id": "pingap",
   "client_secret": "s3cret",
@@ -4879,9 +4869,8 @@ Update a provider; every field is optional and an omitted field keeps its
 value. `client_secret` follows the mask round-trip: omitted or `null` keeps
 the stored secret, sending the `***` mask keeps it too (rejected with `400`
 when nothing is stored — there is no old value to keep), any other value
-replaces it and `""` clears it. `allow_private_network` toggles private-network
-access when present and otherwise keeps its value. `scopes`, when present,
-replaces the whole list (same normalisation as create).
+replaces it and `""` clears it. `scopes`, when present, replaces the whole
+list (same normalisation as create).
 
 Sites that reference the provider are re-pushed their configuration
 immediately, so the data plane enforces the new settings without waiting for
@@ -5016,11 +5005,8 @@ The single external OIDC redirect URI (`<portal-origin>/login/oidc/callback`).
 Query `code` and `state` (or provider `error`). Verifies the state cookie
 matches the stored state and portal origin, consumes the state atomically,
 exchanges the code, validates the ID token (issuer, audience, nonce, `iat`,
-`azp`) and creates the portal session. ID token verification requires an exact
-`kid` match when the token carries one, rejects JWKs whose `use`/`key_ops`/`alg`
-are not usable for signature verification, and only accepts a `kid`-less token
-when the JWKS has exactly one usable signing key. Always clears the state cookie
-on both success and failure.
+`azp`) and creates the portal session. Always clears the state cookie on both
+success and failure.
 
 **Response:** `303` redirect to the saved `next` with the portal session cookie;
 `400` for missing/mismatched/expired/replayed state; `403` for invalid ID token

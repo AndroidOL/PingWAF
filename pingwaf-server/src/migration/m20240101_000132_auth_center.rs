@@ -173,19 +173,6 @@ impl MigrationTrait for Migration {
              ON auth_center_codes (binding_id)",
         )
         .await?;
-        // Legacy external OIDC providers previously reached private networks
-        // unconditionally. Keep existing providers working through an explicit
-        // opt-in; newly created providers default to false.
-        conn.execute_unprepared(
-            "ALTER TABLE oidc_providers \
-             ADD COLUMN IF NOT EXISTS allow_private_network boolean \
-             NOT NULL DEFAULT false",
-        )
-        .await?;
-        conn.execute_unprepared(
-            "UPDATE oidc_providers SET allow_private_network = true",
-        )
-        .await?;
         Ok(())
     }
 
@@ -195,11 +182,6 @@ impl MigrationTrait for Migration {
             "DROP TABLE IF EXISTS auth_center_codes, auth_center_flows,
              auth_binding_secrets, auth_provider_bindings,
              auth_providers, auth_center_settings",
-        )
-        .await?;
-        conn.execute_unprepared(
-            "ALTER TABLE oidc_providers \
-             DROP COLUMN IF EXISTS allow_private_network",
         )
         .await?;
         Ok(())

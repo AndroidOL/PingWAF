@@ -21,6 +21,7 @@ import { NotificationsPage } from '@/pages/NotificationsPage'
 import { AccountPage } from '@/pages/AccountPage'
 import { AdminAuthPage } from '@/pages/AdminAuthPage'
 import { SiteAuthPage } from '@/pages/SiteAuthPage'
+import { IdentityCenterPage } from '@/pages/IdentityCenterPage'
 import { ApiKeysPage } from '@/pages/ApiKeysPage'
 import { ProfilePage } from '@/pages/ProfilePage'
 import { SystemPage } from '@/pages/SystemPage'
@@ -147,6 +148,14 @@ export const router = createBrowserRouter([
       { path: 'traffic', element: <GlobalTrafficPage /> },
       // The old aggregate page forwards bookmarks to the split surfaces.
       { path: 'account', element: <AccountPage /> },
+      {
+        path: 'identity-center',
+        element: (
+          <RequireAdmin>
+            <IdentityCenterPage />
+          </RequireAdmin>
+        ),
+      },
       {
         path: 'admin-auth',
         element: (

@@ -12,6 +12,7 @@ import {
   Prohibit,
   UserCircle,
   ShieldCheck,
+  Fingerprint,
   Key,
   FlowArrow,
   Bell,
@@ -43,6 +44,7 @@ const ADMIN_ONLY_PATHS = new Set([
   '/config-versions',
   '/admin-auth',
   '/site-auth',
+  '/identity-center',
 ])
 
 /**
@@ -75,6 +77,7 @@ export function Sidebar({ collapsed, onNavigate }: SidebarProps) {
       items: [
         { to: '/sites', labelKey: 'nav.sites', icon: Globe },
         { to: '/site-auth', labelKey: 'nav.siteAuth', icon: ShieldCheck },
+        { to: '/identity-center', labelKey: 'nav.identityCenter', icon: Fingerprint },
         { to: '/ip-groups', labelKey: 'nav.ipGroups', icon: FunnelSimple },
         { to: '/blocked-ips', labelKey: 'nav.blockedIps', icon: Prohibit },
         { to: '/ssl', labelKey: 'nav.ssl', icon: Lock },

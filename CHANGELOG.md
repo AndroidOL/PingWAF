@@ -12,6 +12,29 @@ verbatim for reference and attribution, and is not maintained here.
 
 ### Added
 
+- **Unified authentication platform.** Adds a standalone authentication
+  platform that coexists with the legacy identity configuration: a single
+  migration `000132` creates the platform tables (`auth_center_settings`,
+  `auth_providers`, `auth_provider_bindings`, `auth_binding_secrets`,
+  `auth_center_flows`, `auth_center_codes`); admin APIs and the **Security
+  Assets → Unified Authentication Platform** page manage providers, consumer
+  bindings and masked secrets; built-in `oidc`, `oauth2` and `ldap` plugins
+  share one one-time flow/code pipeline; the loopback listener publishes the
+  OIDC Provider facade (discovery/JWKS/authorize/callback/token/login) with
+  ES256 ID tokens and scope/extra-claim filtering. Console, portal and site
+  login runtimes are not switched in this release; consumer integration and
+  removal of their independent identity sources follow in later work.
+- **Unified authentication platform security model.** Binding secrets, the
+  master secret and the ES256 signing key are sealed at rest with
+  `PINGWAF_SECRET_KEY` (legacy plaintext stays readable; writes fail closed
+  without the key); site redirect URIs are matched against the site's domains
+  and exact scheme/port/path; outbound OIDC/OAuth2/LDAP/geo requests validate
+  and pin connection-time DNS answers; response bodies are streamed with a
+  1 MiB cap; LDAP search size/time and per-account login throttling are bounded;
+  expired flows/codes are cleaned periodically; platform settings and
+  provider/binding/secret updates invalidate unfinished flows; PKCE verifier bounds, atomic code expiry,
+  full-hash state cookie names, StartTLS handling, HTML content type and
+  redacted model `Debug` output are enforced.
 - **OIDC cookie secret generator and validation.** The site OIDC panel can
   generate a random 64-character lowercase hexadecimal cookie secret
   (32 random bytes, 256 bits of entropy) and validates manual input against the

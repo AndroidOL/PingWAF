@@ -574,10 +574,7 @@ mod tests {
             ])
             .status()
             .expect("run isolated proxy test process");
-        assert!(
-            status.success(),
-            "isolated proxy environment test failed"
-        );
+        assert!(status.success(), "isolated proxy environment test failed");
     }
 
     #[tokio::test]

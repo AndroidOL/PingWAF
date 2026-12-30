@@ -1207,13 +1207,9 @@ async fn finish_login_flow(
     };
     // Lock consumer configuration first (shared) so the order matches site
     // deletion (site -> binding/flow) and cannot deadlock with it.
-    if let Err(response) = validate_consumer_redirect(
-        state,
-        &txn,
-        binding,
-        &flow.redirect_uri,
-    )
-    .await
+    if let Err(response) =
+        validate_consumer_redirect(state, &txn, binding, &flow.redirect_uri)
+            .await
     {
         if response.status() == StatusCode::INTERNAL_SERVER_ERROR {
             return response;

@@ -5016,8 +5016,11 @@ The single external OIDC redirect URI (`<portal-origin>/login/oidc/callback`).
 Query `code` and `state` (or provider `error`). Verifies the state cookie
 matches the stored state and portal origin, consumes the state atomically,
 exchanges the code, validates the ID token (issuer, audience, nonce, `iat`,
-`azp`) and creates the portal session. Always clears the state cookie on both
-success and failure.
+`azp`) and creates the portal session. ID token verification requires an exact
+`kid` match when the token carries one, rejects JWKs whose `use`/`key_ops`/`alg`
+are not usable for signature verification, and only accepts a `kid`-less token
+when the JWKS has exactly one usable signing key. Always clears the state cookie
+on both success and failure.
 
 **Response:** `303` redirect to the saved `next` with the portal session cookie;
 `400` for missing/mismatched/expired/replayed state; `403` for invalid ID token

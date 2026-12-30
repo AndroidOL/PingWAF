@@ -9,8 +9,12 @@
 //! `(binding_id, field)`) through AES-GCM additional authenticated data so a
 //! row copied to another field or binding does not decrypt.
 
+use std::collections::BTreeMap;
+
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
+use crate::models::{auth_binding_secret, auth_center_setting};
 use crate::notify::secretbox;
 
 const SEALED_PREFIX: &str = "enc:v1:";
@@ -63,6 +67,42 @@ pub fn open_secret(stored: &str, aad: &str) -> Result<String, String> {
         "stored unified authentication platform secret could not be decrypted; check PINGWAF_SECRET_KEY"
             .to_string()
     })
+}
+
+/// Loads and decrypts every stored secret for one consumer binding.
+///
+/// Callers map the returned error string to their own API error shape.
+pub async fn load_binding_secrets<C: ConnectionTrait>(
+    db: &C,
+    binding_id: Uuid,
+) -> Result<BTreeMap<String, String>, String> {
+    let rows = auth_binding_secret::Entity::find()
+        .filter(auth_binding_secret::Column::BindingId.eq(binding_id))
+        .all(db)
+        .await
+        .map_err(|err| format!("binding secrets query failed: {err}"))?;
+    let mut secrets = BTreeMap::new();
+    for row in rows {
+        let aad = binding_secret_aad(binding_id, &row.field);
+        let value = open_secret(&row.value, &aad).map_err(|err| {
+            format!("binding secret '{}' decryption failed: {err}", row.field)
+        })?;
+        secrets.insert(row.field, value);
+    }
+    Ok(secrets)
+}
+
+/// Decrypts the platform master secret and ES256 signing key in place using
+/// their bound AAD contexts. Callers keep their own error/logging shape.
+pub fn decrypt_settings_row(
+    mut row: auth_center_setting::Model,
+) -> Result<auth_center_setting::Model, String> {
+    row.master_secret = open_secret(&row.master_secret, MASTER_SECRET_AAD)
+        .map_err(|err| format!("master secret decryption failed: {err}"))?;
+    row.private_key_der_b64 =
+        open_secret(&row.private_key_der_b64, PRIVATE_KEY_AAD)
+            .map_err(|err| format!("signing key decryption failed: {err}"))?;
+    Ok(row)
 }
 
 #[cfg(test)]

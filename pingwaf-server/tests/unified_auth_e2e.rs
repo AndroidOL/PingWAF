@@ -31,10 +31,10 @@ use pingwaf_server::config::ServerConfig;
 use pingwaf_server::config_history::{self, VersionScope};
 use pingwaf_server::grpc::AgentRegistry;
 use pingwaf_server::migration::Migrator;
-use pingwaf_server::models::{instance_setting, user};
+use pingwaf_server::models::{instance_setting, oidc_provider, user};
 use sea_orm::{
     ActiveModelTrait, ConnectionTrait, Database, DatabaseConnection,
-    EntityTrait, Set,
+    EntityTrait, Set, TransactionTrait,
 };
 use sea_orm_migration::MigratorTrait;
 use serde::Deserialize;
@@ -153,6 +153,39 @@ async fn admin_call(
         None => axum::body::Body::empty(),
     };
     call(app, method, &format!("/api/v1{path}"), headers, body).await
+}
+
+async fn concurrent_admin_call(
+    db: &DatabaseConnection,
+    app: &Router,
+    token: &str,
+    lock_sql: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> TestResp {
+    let tx = db.begin().await.unwrap();
+    tx.execute_unprepared(lock_sql).await.unwrap();
+    let app = app.clone();
+    let token = token.to_string();
+    let path = path.to_string();
+    let mut handle = tokio::spawn(async move {
+        admin_call(&app, &token, method, &path, body).await
+    });
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            &mut handle
+        )
+        .await
+        .is_err(),
+        "provider update must wait for the locked row"
+    );
+    tx.commit().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 fn basic_auth(client_id: &str, secret: &str) -> String {
@@ -1341,6 +1374,78 @@ async fn unified_auth_end_to_end_and_negative_security_cases() {
         format!("oidc:{provider_id}:{}:external-alice", issuer_key(&stub2));
     assert_eq!(stub2_claims["sub"], json!(stub2_sub));
     assert_ne!(stub2_sub, stub1_sub);
+
+    // Concurrent updates to another provider field must merge from the locked
+    // row and preserve a concurrent allow_private_network disable. Use a
+    // public-issuer provider so disabling private access does not itself fail
+    // issuer validation.
+    let race_provider_resp = admin_call(
+        &api,
+        &admin_token,
+        Method::POST,
+        "/oidc/providers",
+        Some(json!({
+            "name": format!("Concurrent {short}"),
+            "allow_private_network": true,
+            "issuer": "https://idp.example.com",
+            "client_id": "race-client",
+            "scopes": ["openid"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        race_provider_resp.status,
+        "create race provider: {}",
+        race_provider_resp.text()
+    );
+    let race_provider_id: Uuid =
+        serde_json::from_value(race_provider_resp.json()["id"].clone())
+            .unwrap();
+    let concurrent_update = concurrent_admin_call(
+        &db,
+        &api,
+        &admin_token,
+        &format!(
+            "UPDATE oidc_providers SET allow_private_network = false WHERE id = '{}'",
+            race_provider_id
+        ),
+        Method::PUT,
+        &format!("/oidc/providers/{race_provider_id}"),
+        Some(json!({"client_id": "race-client-concurrent"})),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        concurrent_update.status,
+        "concurrent provider update failed: {}",
+        concurrent_update.text()
+    );
+    let concurrent_provider = concurrent_update.json();
+    assert_eq!(
+        concurrent_provider["allow_private_network"],
+        json!(false),
+        "provider update must preserve concurrent private-network disable"
+    );
+    assert_eq!(
+        concurrent_provider["client_id"],
+        json!("race-client-concurrent")
+    );
+    let stored_provider = oidc_provider::Entity::find_by_id(race_provider_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored_provider.allow_private_network);
+    let delete_race_provider = admin_call(
+        &api,
+        &admin_token,
+        Method::DELETE,
+        &format!("/oidc/providers/{race_provider_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, delete_race_provider.status);
 
     // Auth-mode changes revoke sessions and switching back does not revive
     // them. External session -> local mode.

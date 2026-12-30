@@ -231,15 +231,6 @@ impl AuthProviderPlugin for OidcPlugin {
         let discovery = oidc::discover_config(&client)
             .await
             .map_err(|err| format!("OIDC discovery failed: {err}"))?;
-        for (name, raw) in [
-            ("authorization_endpoint", &discovery.authorization_endpoint),
-            ("token_endpoint", &discovery.token_endpoint),
-            ("jwks_uri", &discovery.jwks_uri),
-        ] {
-            validate_endpoint(raw, allow_private, allow_insecure).map_err(
-                |message| format!("OIDC {name} rejected: {message}"),
-            )?;
-        }
         Ok(json!({
             "issuer": discovery.issuer,
             "authorization_endpoint": discovery.authorization_endpoint,
@@ -260,22 +251,9 @@ impl AuthProviderPlugin for OidcPlugin {
         Self::validate_secrets(secrets)?;
         let binding = Self::parse_binding_config(binding_config)?;
         let client = client_config(&provider, &binding, secrets);
-        let allow_private =
-            provider["allow_private_network"].as_bool().unwrap_or(false);
-        let allow_insecure =
-            provider["allow_insecure_http"].as_bool().unwrap_or(false);
         let discovery = oidc::discover_config(&client)
             .await
             .map_err(|err| format!("OIDC discovery failed: {err}"))?;
-        for (name, raw) in [
-            ("authorization_endpoint", &discovery.authorization_endpoint),
-            ("token_endpoint", &discovery.token_endpoint),
-            ("jwks_uri", &discovery.jwks_uri),
-        ] {
-            validate_endpoint(raw, allow_private, allow_insecure).map_err(
-                |message| format!("OIDC {name} rejected: {message}"),
-            )?;
-        }
         let mut url = url::Url::parse(&discovery.authorization_endpoint)
             .map_err(|_| "Invalid OIDC authorization endpoint".to_string())?;
         let verifier = random_url_token(32);
@@ -327,15 +305,6 @@ impl AuthProviderPlugin for OidcPlugin {
         let discovery = oidc::discover_config(&client)
             .await
             .map_err(|err| format!("OIDC discovery failed: {err}"))?;
-        for (name, raw) in [
-            ("authorization_endpoint", &discovery.authorization_endpoint),
-            ("token_endpoint", &discovery.token_endpoint),
-            ("jwks_uri", &discovery.jwks_uri),
-        ] {
-            validate_endpoint(raw, allow_private, allow_insecure).map_err(
-                |message| format!("OIDC {name} rejected: {message}"),
-            )?;
-        }
         let tokens = oidc::exchange_code_config(
             &client,
             &discovery,
@@ -532,31 +501,6 @@ fn validate_issuer(
         .ok_or_else(|| "issuer has no host".to_string())?;
     validate_host(host, allow_private)?;
     Ok(trimmed.to_string())
-}
-
-fn validate_endpoint(
-    raw: &str,
-    allow_private: bool,
-    allow_insecure: bool,
-) -> Result<(), String> {
-    let url = url::Url::parse(raw)
-        .map_err(|_| "provider returned an invalid endpoint URL".to_string())?;
-    let scheme = url.scheme();
-    if scheme != "https" && !(allow_insecure && scheme == "http") {
-        return Err(
-            "provider endpoints must use https (http requires allow_insecure_http)"
-                .to_string(),
-        );
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(
-            "provider endpoint must not contain credentials".to_string()
-        );
-    }
-    let host = url
-        .host_str()
-        .ok_or_else(|| "provider endpoint has no host".to_string())?;
-    validate_host(host, allow_private)
 }
 
 fn validate_host(host: &str, allow_private: bool) -> Result<(), String> {

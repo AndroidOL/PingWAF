@@ -7,7 +7,9 @@
 
 use std::time::Duration;
 
-use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::jwk::{
+    Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse,
+};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::Value;
@@ -331,6 +333,79 @@ pub fn validate_id_token(
     )
 }
 
+fn jwk_usable_for_signature(
+    jwk: &Jwk,
+    alg: Algorithm,
+) -> Result<(), OidcError> {
+    if let Some(key_use) = &jwk.common.public_key_use {
+        if *key_use != PublicKeyUse::Signature {
+            return Err(OidcError(
+                "JWK is not intended for signature verification".into(),
+            ));
+        }
+    }
+    if let Some(operations) = &jwk.common.key_operations {
+        if !operations.contains(&KeyOperations::Verify) {
+            return Err(OidcError(
+                "JWK key_ops does not permit signature verification".into(),
+            ));
+        }
+    }
+    if let Some(key_alg) = jwk.common.key_algorithm {
+        if key_alg != KeyAlgorithm::from(alg) {
+            return Err(OidcError(
+                "JWK alg does not match the ID token alg".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn select_verification_jwk<'a>(
+    jwks: &'a JwkSet,
+    kid: Option<&str>,
+    alg: Algorithm,
+) -> Result<&'a Jwk, OidcError> {
+    match kid {
+        Some(kid) => {
+            let mut matches = jwks
+                .keys
+                .iter()
+                .filter(|jwk| jwk.common.key_id.as_deref() == Some(kid));
+            let Some(jwk) = matches.next() else {
+                return Err(OidcError(
+                    "JWKS contains no key matching the ID token kid".into(),
+                ));
+            };
+            if matches.next().is_some() {
+                return Err(OidcError(
+                    "JWKS contains duplicate keys for the ID token kid".into(),
+                ));
+            }
+            jwk_usable_for_signature(jwk, alg)?;
+            Ok(jwk)
+        },
+        None => {
+            let usable: Vec<&Jwk> = jwks
+                .keys
+                .iter()
+                .filter(|jwk| jwk_usable_for_signature(jwk, alg).is_ok())
+                .collect();
+            match usable.as_slice() {
+                [jwk] => Ok(*jwk),
+                [] => Err(OidcError(
+                    "JWKS contains no usable key for ID token verification"
+                        .into(),
+                )),
+                _ => Err(OidcError(
+                    "JWKS contains multiple usable keys and the ID token has no kid"
+                        .into(),
+                )),
+            }
+        },
+    }
+}
+
 pub fn validate_id_token_config(
     config: &OidcClientConfig,
     jwks: &JwkSet,
@@ -341,16 +416,8 @@ pub fn validate_id_token_config(
     if !allowed_algorithm(header.alg) {
         return Err(OidcError("ID token uses a disallowed algorithm".into()));
     }
-    let key = match header.kid.as_deref().and_then(|kid| jwks.find(kid)) {
-        Some(jwk) => DecodingKey::from_jwk(jwk)?,
-        None => {
-            let jwk = jwks
-                .keys
-                .first()
-                .ok_or_else(|| OidcError("JWKS contains no keys".into()))?;
-            DecodingKey::from_jwk(jwk)?
-        },
-    };
+    let jwk = select_verification_jwk(jwks, header.kid.as_deref(), header.alg)?;
+    let key = DecodingKey::from_jwk(jwk)?;
     let mut validation = Validation::new(header.alg);
     validation.leeway = 60;
     validation.set_issuer(&[config.issuer.trim_end_matches('/')]);
@@ -710,6 +777,85 @@ mod token_tests {
             "nonce-1"
         )
         .is_ok());
+    }
+
+    fn token_with_header(
+        header: Header,
+        nonce: &str,
+        audience: serde_json::Value,
+    ) -> String {
+        let now = chrono::Utc::now().timestamp();
+        let claims = json!({
+            "iss": "https://issuer.test",
+            "aud": audience,
+            "sub": "subject-1",
+            "nonce": nonce,
+            "email": "user@example.com",
+            "email_verified": true,
+            "iat": now,
+            "exp": now + 300
+        });
+        encode(
+            &header,
+            &claims,
+            &EncodingKey::from_rsa_pem(TEST_KEY.as_bytes()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn jwks_kid_must_match_when_present() {
+        let provider = provider();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("missing-key".into());
+        let token =
+            token_with_header(header, "nonce-1", json!("console-client"));
+        let err = validate_id_token(&provider, &jwks(), &token, "nonce-1")
+            .unwrap_err();
+        assert!(err.0.contains("kid"));
+    }
+
+    #[test]
+    fn jwks_without_kid_requires_a_single_usable_key() {
+        let provider = provider();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = None;
+        let token =
+            token_with_header(header, "nonce-1", json!("console-client"));
+        assert!(
+            validate_id_token(&provider, &jwks(), &token, "nonce-1").is_ok()
+        );
+
+        let mut multiple = jwks();
+        let mut second = multiple.keys[0].clone();
+        second.common.key_id = Some("second-key".into());
+        multiple.keys.push(second);
+        let err = validate_id_token(&provider, &multiple, &token, "nonce-1")
+            .unwrap_err();
+        assert!(err.0.contains("no kid"));
+    }
+
+    #[test]
+    fn jwks_rejects_incompatible_use_key_ops_or_alg() {
+        let provider = provider();
+        let token = token("nonce-1", "console-client");
+        let mut encryption = jwks();
+        encryption.keys[0].common.public_key_use =
+            Some(PublicKeyUse::Encryption);
+        assert!(validate_id_token(&provider, &encryption, &token, "nonce-1")
+            .is_err());
+
+        let mut sign_only = jwks();
+        sign_only.keys[0].common.key_operations =
+            Some(vec![KeyOperations::Sign]);
+        assert!(validate_id_token(&provider, &sign_only, &token, "nonce-1")
+            .is_err());
+
+        let mut wrong_alg = jwks();
+        wrong_alg.keys[0].common.key_algorithm = Some(KeyAlgorithm::RS512);
+        let err = validate_id_token(&provider, &wrong_alg, &token, "nonce-1")
+            .unwrap_err();
+        assert!(err.0.contains("alg"));
     }
 
     #[test]

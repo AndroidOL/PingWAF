@@ -23,21 +23,16 @@ use sea_orm::{
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use crate::api::rate_limit;
 use crate::api::state::AppState;
 use crate::auth_center::runtime;
-use crate::auth_center::secrets::{
-    binding_secret_aad, open_secret, MASTER_SECRET_AAD, PRIVATE_KEY_AAD,
-};
 use crate::auth_center::{
     plugin_for, ExternalIdentity, LoginCallbackContext, StartLoginContext,
 };
 use crate::models::{
-    auth_binding_secret, auth_center_code, auth_center_flow,
-    auth_center_setting, auth_provider, auth_provider_binding,
-    instance_setting, site, site_oidc, site_ssl,
+    auth_center_code, auth_center_flow, auth_center_setting, auth_provider,
+    auth_provider_binding, instance_setting, site, site_oidc, site_ssl,
 };
 
 const STATE_COOKIE_BASE: &str = "pingwaf_auth_center_state";
@@ -109,7 +104,7 @@ async fn load_enabled_settings(
                 "Unified authentication platform unavailable",
             )
         })?;
-    let Some(mut row) = row else {
+    let Some(row) = row else {
         return Err(text_response(
             StatusCode::NOT_FOUND,
             "Unified authentication platform is not enabled",
@@ -121,22 +116,15 @@ async fn load_enabled_settings(
             "Unified authentication platform is not enabled",
         ));
     }
-    row.master_secret = open_secret(&row.master_secret, MASTER_SECRET_AAD)
-        .map_err(|err| {
-        tracing::error!(error = %err, "unified authentication platform master secret decryption failed");
-        text_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Unified authentication platform signing material could not be decrypted",
-        )
-    })?;
-    row.private_key_der_b64 =
-        open_secret(&row.private_key_der_b64, PRIVATE_KEY_AAD).map_err(|err| {
-            tracing::error!(error = %err, "unified authentication platform signing key decryption failed");
+    let row = crate::auth_center::secrets::decrypt_settings_row(row).map_err(
+        |err| {
+            tracing::error!(error = %err, "unified authentication platform settings decryption failed");
             text_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Unified authentication platform signing material could not be decrypted",
             )
-        })?;
+        },
+    )?;
     if row.master_secret.is_empty()
         || row.private_key_der_b64.is_empty()
         || row.jwk_x.is_empty()
@@ -281,7 +269,12 @@ async fn resolve_client(
             "Unsupported identity provider kind",
         ));
     };
-    let secrets = load_secrets(&state.db, binding.id).await.map_err(|err| {
+    let secrets = crate::auth_center::secrets::load_binding_secrets(
+        &state.db,
+        binding.id,
+    )
+    .await
+    .map_err(|err| {
         tracing::error!(error = %err, "unified authentication platform secrets lookup failed");
         text_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -323,26 +316,6 @@ async fn resolve_client(
         config,
         scopes,
     })
-}
-
-async fn load_secrets(
-    db: &sea_orm::DatabaseConnection,
-    binding_id: Uuid,
-) -> Result<BTreeMap<String, String>, String> {
-    let rows = auth_binding_secret::Entity::find()
-        .filter(auth_binding_secret::Column::BindingId.eq(binding_id))
-        .all(db)
-        .await
-        .map_err(|err| format!("binding secrets query failed: {err}"))?;
-    let mut secrets = BTreeMap::new();
-    for row in rows {
-        let aad = binding_secret_aad(binding_id, &row.field);
-        let value = open_secret(&row.value, &aad).map_err(|err| {
-            format!("binding secret '{}' decryption failed: {err}", row.field)
-        })?;
-        secrets.insert(row.field, value);
-    }
-    Ok(secrets)
 }
 
 fn redirect_uri_transport_ok(url: &url::Url) -> bool {
@@ -1076,7 +1049,11 @@ async fn callback_inner(
             "Unsupported identity provider kind",
         );
     };
-    let secrets = match load_secrets(&state.db, binding.id).await {
+    let secrets = match crate::auth_center::secrets::load_binding_secrets(
+        &state.db, binding.id,
+    )
+    .await
+    {
         Ok(secrets) => secrets,
         Err(err) => {
             tracing::error!(error = %err, "unified authentication platform secrets lookup failed");

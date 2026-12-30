@@ -23,7 +23,7 @@ use std::collections::HashMap;
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -252,7 +252,12 @@ async fn update(
                 .to_string(),
         ));
     }
-    let row = load(&state, id).await?;
+    let txn = state.db.begin().await?;
+    let row = oidc_provider::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("provider not found".to_string()))?;
 
     let mut name = row.name.clone();
     if let Some(submitted) = payload.name {
@@ -267,7 +272,7 @@ async fn update(
         if candidate != row.name {
             let taken = oidc_provider::Entity::find()
                 .filter(oidc_provider::Column::Name.eq(candidate.as_str()))
-                .one(&state.db)
+                .one(&txn)
                 .await?
                 .is_some();
             if taken {
@@ -292,10 +297,8 @@ async fn update(
     }
 
     if payload.enabled == Some(false)
-        && crate::api::unified_auth::provider_is_active_external_idp(
-            &state.db, id,
-        )
-        .await?
+        && crate::api::unified_auth::provider_is_active_external_idp(&txn, id)
+            .await?
     {
         return Err(ApiError::Conflict(
             "this provider is the unified auth portal's external IdP; switch the portal to another provider or local login first"
@@ -328,7 +331,7 @@ async fn update(
         Some(submitted) => normalize_scopes(submitted)?,
         None => crate::api::site_oidc::decode_scopes(&row.scopes)?,
     };
-    if crate::api::unified_auth::provider_is_referenced(&state.db, id).await? {
+    if crate::api::unified_auth::provider_is_referenced(&txn, id).await? {
         crate::api::unified_auth::validate_external_idp_issuer(&issuer)?;
     }
     let issuer_changed =
@@ -347,14 +350,13 @@ async fn update(
         ApiError::Internal(format!("failed to encode scopes: {err}"))
     })?);
     active.updated_at = Set(chrono::Utc::now());
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&txn).await?;
 
     if issuer_changed {
-        crate::api::unified_auth::revoke_provider_sessions(
-            &state.db, updated.id,
-        )
-        .await?;
+        crate::api::unified_auth::revoke_provider_sessions(&txn, updated.id)
+            .await?;
     }
+    txn.commit().await?;
 
     tracing::info!(
         provider_id = %updated.id,
@@ -375,7 +377,6 @@ async fn update(
     Ok(Json(to_view(&state, &updated).await?))
 }
 
-/// `DELETE /api/v1/oidc/providers/{provider_id}`
 async fn destroy(
     State(state): State<AppState>,
     admin: AdminUser,

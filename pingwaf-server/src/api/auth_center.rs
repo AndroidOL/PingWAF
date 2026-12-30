@@ -25,8 +25,8 @@ use crate::api::error::ApiError;
 use crate::api::state::AppState;
 use crate::auth::AdminUser;
 use crate::auth_center::secrets::{
-    binding_secret_aad, encryption_configured, is_sealed, open_secret,
-    seal_secret, MASTER_SECRET_AAD, PRIVATE_KEY_AAD,
+    binding_secret_aad, encryption_configured, is_sealed, seal_secret,
+    MASTER_SECRET_AAD, PRIVATE_KEY_AAD,
 };
 use crate::auth_center::settings::{
     ensure_material, normalize_public_url, MaterialInput,
@@ -138,25 +138,15 @@ fn default_settings() -> auth_center_setting::Model {
 }
 
 fn decrypt_settings_row(
-    mut row: auth_center_setting::Model,
+    row: auth_center_setting::Model,
 ) -> Result<auth_center_setting::Model, ApiError> {
-    row.master_secret = open_secret(&row.master_secret, MASTER_SECRET_AAD)
-        .map_err(|err| {
-        tracing::error!(error = %err, "unified authentication platform master secret decryption failed");
+    crate::auth_center::secrets::decrypt_settings_row(row).map_err(|err| {
+        tracing::error!(error = %err, "unified authentication platform settings decryption failed");
         ApiError::Internal(
             "Unified authentication platform settings could not be decrypted; check PINGWAF_SECRET_KEY"
                 .to_string(),
         )
-    })?;
-    row.private_key_der_b64 =
-        open_secret(&row.private_key_der_b64, PRIVATE_KEY_AAD).map_err(|err| {
-            tracing::error!(error = %err, "unified authentication platform signing key decryption failed");
-            ApiError::Internal(
-                "Unified authentication platform settings could not be decrypted; check PINGWAF_SECRET_KEY"
-                    .to_string(),
-            )
-        })?;
-    Ok(row)
+    })
 }
 
 async fn load_settings(
@@ -828,23 +818,15 @@ async fn load_binding_secrets<C: ConnectionTrait>(
     db: &C,
     binding_id: Uuid,
 ) -> Result<BTreeMap<String, String>, ApiError> {
-    let rows = auth_binding_secret::Entity::find()
-        .filter(auth_binding_secret::Column::BindingId.eq(binding_id))
-        .all(db)
-        .await?;
-    let mut secrets = BTreeMap::new();
-    for row in rows {
-        let aad = binding_secret_aad(binding_id, &row.field);
-        let value = open_secret(&row.value, &aad).map_err(|err| {
-            tracing::error!(error = %err, binding_id = %binding_id, field = %row.field, "unified authentication platform binding secret decryption failed");
+    crate::auth_center::secrets::load_binding_secrets(db, binding_id)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, binding_id = %binding_id, "unified authentication platform binding secret loading failed");
             ApiError::Internal(
                 "Stored unified authentication platform secret could not be decrypted; check PINGWAF_SECRET_KEY"
                     .to_string(),
             )
-        })?;
-        secrets.insert(row.field, value);
-    }
-    Ok(secrets)
+        })
 }
 
 async fn replace_binding_secrets<C: ConnectionTrait>(

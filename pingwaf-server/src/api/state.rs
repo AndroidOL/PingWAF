@@ -7,6 +7,7 @@ use sea_orm::DatabaseConnection;
 
 use crate::api::self_protection::SelfProtection;
 use crate::api::unified_auth::PortalRuntime;
+use crate::auth_center::runtime::AuthCenterRuntime;
 use crate::config::ServerConfig;
 use crate::es::ElasticsearchClient;
 use crate::grpc::cache_status::CacheStatusRegistry;
@@ -38,6 +39,8 @@ pub struct AppState {
     pub protection: Arc<SelfProtection>,
     /// Lifecycle of the loopback unified-auth portal listener.
     pub unified_auth: PortalRuntime,
+    /// Lifecycle of the loopback authentication center facade listener.
+    pub auth_center_runtime: AuthCenterRuntime,
 }
 
 impl AppState {
@@ -55,6 +58,7 @@ impl AppState {
             control_tls: Arc::new(ControlPlaneTls::new(false)),
             protection: Arc::new(SelfProtection::new()),
             unified_auth: PortalRuntime::default(),
+            auth_center_runtime: AuthCenterRuntime::default(),
         }
     }
 
@@ -75,6 +79,7 @@ impl AppState {
             control_tls: Arc::new(ControlPlaneTls::new(false)),
             protection: Arc::new(SelfProtection::new()),
             unified_auth: PortalRuntime::default(),
+            auth_center_runtime: AuthCenterRuntime::default(),
         }
     }
 

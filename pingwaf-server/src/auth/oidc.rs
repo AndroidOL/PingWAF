@@ -34,6 +34,9 @@ pub struct OidcClientConfig {
     pub client_id: String,
     pub client_secret: String,
     pub allow_insecure_http: bool,
+    /// Allows DNS answers in private/loopback ranges while still rejecting
+    /// link-local/metadata and special addresses at connection time.
+    pub allow_private_network: bool,
 }
 
 impl From<&console_oidc_provider::Model> for OidcClientConfig {
@@ -43,6 +46,7 @@ impl From<&console_oidc_provider::Model> for OidcClientConfig {
             client_id: provider.client_id.clone(),
             client_secret: provider.client_secret.clone(),
             allow_insecure_http: provider.allow_insecure_http,
+            allow_private_network: true,
         }
     }
 }
@@ -70,12 +74,22 @@ impl From<jsonwebtoken::errors::Error> for OidcError {
     }
 }
 
-fn client() -> Result<reqwest::Client, OidcError> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(OidcError::from)
+fn client(allow_private: bool) -> Result<reqwest::Client, OidcError> {
+    crate::net_policy::build_http_client(allow_private, Duration::from_secs(10))
+        .map_err(OidcError)
+}
+
+async fn bounded_body(
+    mut response: reqwest::Response,
+) -> Result<Vec<u8>, OidcError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > 1_048_576 {
+            return Err(OidcError("response is too large".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn endpoint_ok(raw: &str, allow_insecure: bool) -> Result<Url, OidcError> {
@@ -100,14 +114,17 @@ pub async fn discover_config(
 ) -> Result<Discovery, OidcError> {
     let issuer = config.issuer.trim_end_matches('/');
     let url = format!("{issuer}/.well-known/openid-configuration");
-    let response = client()?.get(&url).send().await?;
+    let response = client(config.allow_private_network)?
+        .get(&url)
+        .send()
+        .await?;
     if !response.status().is_success() {
         return Err(OidcError(format!(
             "discovery returned HTTP {}",
             response.status()
         )));
     }
-    let bytes = response.bytes().await?;
+    let bytes = bounded_body(response).await?;
     if bytes.len() > 1_048_576 {
         return Err(OidcError("discovery document is too large".into()));
     }
@@ -160,7 +177,7 @@ pub async fn exchange_code_config(
         ("code_verifier", code_verifier),
         ("client_id", config.client_id.as_str()),
     ];
-    let http = client()?;
+    let http = client(config.allow_private_network)?;
     let response = if config.client_secret.is_empty() {
         http.post(&discovery.token_endpoint)
             .form(&form)
@@ -193,7 +210,7 @@ pub async fn exchange_code_config(
             response.status()
         )));
     }
-    let bytes = response.bytes().await?;
+    let bytes = bounded_body(response).await?;
     if bytes.len() > 1_048_576 {
         return Err(OidcError("token response is too large".into()));
     }
@@ -205,18 +222,24 @@ pub async fn jwks(
     _provider: &console_oidc_provider::Model,
     discovery: &Discovery,
 ) -> Result<JwkSet, OidcError> {
-    fetch_jwks(discovery).await
+    fetch_jwks(discovery, true).await
 }
 
-pub async fn fetch_jwks(discovery: &Discovery) -> Result<JwkSet, OidcError> {
-    let response = client()?.get(&discovery.jwks_uri).send().await?;
+pub async fn fetch_jwks(
+    discovery: &Discovery,
+    allow_private_network: bool,
+) -> Result<JwkSet, OidcError> {
+    let response = client(allow_private_network)?
+        .get(&discovery.jwks_uri)
+        .send()
+        .await?;
     if !response.status().is_success() {
         return Err(OidcError(format!(
             "JWKS endpoint returned HTTP {}",
             response.status()
         )));
     }
-    let bytes = response.bytes().await?;
+    let bytes = bounded_body(response).await?;
     if bytes.len() > 1_048_576 {
         return Err(OidcError("JWKS document is too large".into()));
     }

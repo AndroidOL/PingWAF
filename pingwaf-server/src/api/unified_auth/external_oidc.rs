@@ -119,6 +119,7 @@ pub(super) async fn external_oidc_start(
         client_id: provider.client_id.clone(),
         client_secret: provider.client_secret.clone(),
         allow_insecure_http: is_loopback_http_url(&provider.issuer),
+        allow_private_network: true,
     };
     let discovery = match oidc::discover_config(&config).await {
         Ok(discovery) => discovery,
@@ -347,6 +348,7 @@ async fn external_oidc_callback_inner(
         client_id: provider.client_id.clone(),
         client_secret: provider.client_secret.clone(),
         allow_insecure_http: is_loopback_http_url(&provider.issuer),
+        allow_private_network: true,
     };
     let discovery = match oidc::discover_config(&config).await {
         Ok(discovery) => discovery,
@@ -380,7 +382,7 @@ async fn external_oidc_callback_inner(
     let Some(id_token) = tokens.get("id_token").and_then(Value::as_str) else {
         return text_response(StatusCode::BAD_GATEWAY, "No ID token returned");
     };
-    let jwks = match oidc::fetch_jwks(&discovery).await {
+    let jwks = match oidc::fetch_jwks(&discovery, true).await {
         Ok(jwks) => jwks,
         Err(_) => {
             return text_response(StatusCode::BAD_GATEWAY, "JWKS fetch failed")

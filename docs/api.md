@@ -7294,3 +7294,222 @@ The control plane's own access log has its own window,
 `access_log_retention_days` on `GET/PUT /settings/api-protection` (default
 `30` days). The scheduled sweep enforces it; an ad-hoc `DELETE /logs/purge`
 without `site_id` trims it with the same `older_than_days` as the site logs.
+
+---
+
+## Unified Authentication Platform
+
+The unified authentication platform stores shared external providers and
+per-consumer bindings in its own tables (created by migration `000132`); it
+does not read or write the legacy `oidc_providers` / `console_oidc_providers`
+stores. All administration
+routes require the `admin` role. Binding secrets are stored separately, masked
+as `***` when set and `""` when unset, and never returned in clear text.
+Binding secrets, the platform master secret and the ES256 signing key are sealed
+at rest with `PINGWAF_SECRET_KEY` (AES-256-GCM); legacy plaintext rows remain
+readable, while storing or rotating secrets without the key is refused
+(fail closed). Provider plugins include `oidc` (OpenID Connect discovery/ID token). Outbound provider requests validate every
+resolved address at connection time and pin the connection to it, so DNS
+rebinding cannot bypass the private/link-local address policy.
+
+#### Scope and boundaries
+
+This release introduces the **unified authentication platform** as a standalone
+service that coexists with the legacy identity configuration. It does not
+switch the runtime login flow of Console, Portal or Sites and does not read or
+write the legacy `oidc_providers` / `console_oidc_providers` stores.
+`auth_provider_bindings` are integration preparation: no consumer uses a
+binding yet, and a Site binding still takes its callback path/domain/HTTPS
+constraint from the existing read-only `site_oidc` configuration. Later work
+connects the three consumer modules to the platform and then removes their
+legacy identity sources and compatibility paths.
+
+The platform authenticates the upstream identity, normalizes the subject per
+provider and issuer, filters claims and issues downstream OIDC tokens. It does
+**not** merge accounts across providers, create local users or grant
+Console/Portal/Site permissions — those remain consumer responsibilities. Do not
+use email as a cross-provider identity key; the same email from two providers
+remains a different `sub`. Changing the platform `public_url` or enabled state
+invalidates all unfinished login flows in the same transaction; changing a
+provider, binding or binding secret invalidates the affected bindings'
+unfinished flows. A stale flow can therefore not complete against the new
+configuration; the consumer simply restarts login.
+
+#### Cluster deployment and security notes
+
+Each control-plane instance that receives authentication requests runs its own
+loopback listener; the reverse proxy forwards the public `public_url` to that
+instance's local listener. All instances must share the same database, the same
+`PINGWAF_SECRET_KEY` and the same platform signing material (flows and codes live
+in the database, so Callback/Token may land on different instances). There is
+no master-secret rotation endpoint yet; manually rotating the master secret
+changes every derived downstream client secret at once, so all consumers must
+be updated together.
+
+### GET /auth-center/settings
+
+Return the singleton platform settings: `enabled`, `public_url`,
+`master_secret_configured`, `key_configured`, `kid` and `updated_at`. Key
+material is never returned.
+
+### PUT /auth-center/settings
+
+Update `enabled` and/or `public_url`. `public_url` must be an HTTPS origin
+(HTTP is only allowed for localhost/loopback) without a path, credentials,
+query or fragment; enabling requires a non-empty URL. Missing master secret and
+ES256 signing material are generated once and kept stable on later saves.
+Changing `enabled` or `public_url` invalidates all unfinished login flows in
+the same transaction.
+
+### GET /auth-center/plugins
+
+List built-in provider plugin metadata (`plugins[]`): `kind`, `display_name`,
+`supports_connection_test`, `fields[]` (provider/binding fields, input hint,
+required, secret, default) and `secret_fields[]`.
+
+### GET /auth-center/providers
+
+List identity providers ordered by name with `usage` counts by consumer kind
+(`console`, `portal`, `site`). Provider `config` contains non-secret settings
+only.
+
+### POST /auth-center/providers
+
+Create a provider. Requires `name` (trimmed, 1-128 characters, unique; the
+reserved unified-auth name is rejected), `kind` (currently `oidc`) and `config`
+validated by the plugin. OIDC config accepts `issuer` (required, https unless
+explicitly allowed), `allow_private_network` (default false) and
+`allow_insecure_http` (default false; requires private-network opt-in); private
+or link-local targets are rejected unless explicitly allowed.
+
+### GET /auth-center/providers/{provider_id}
+
+Return one provider in the list shape. Unknown ids answer `404`; malformed ids
+answer `400`.
+
+### PUT /auth-center/providers/{provider_id}
+
+Update `name`, `enabled` and/or `config`. `kind` cannot be changed. Config is
+revalidated and normalised by the plugin; a duplicate name answers `400`.
+Updating a provider invalidates all unfinished login flows belonging to its
+bindings.
+
+### DELETE /auth-center/providers/{provider_id}
+
+Delete a provider. Refused with `409 conflict` while any binding still
+references it. Success returns `{ "deleted": true }`.
+
+### POST /auth-center/providers/{provider_id}/test
+
+Run the plugin connection test against the configured provider (for OIDC:
+discovery plus endpoint/network validation). Returns `{ "ok": true, "kind",
+"details" }` on success; validation/config errors are `400` and upstream
+failures `502 bad_gateway`. Secrets are never included in the response.
+
+### GET /auth-center/bindings
+
+List bindings ordered by consumer kind/creation; supports optional
+`consumer_kind` (`console`/`portal`/`site`) and `consumer_id` query filters.
+Each item includes provider name/kind, consumer target, `enabled`, binding
+`config`, masked `secrets` and timestamps.
+
+### POST /auth-center/bindings
+
+Create a binding for a provider. `consumer_kind=console|portal` requires
+`consumer_id` to be omitted; `consumer_kind=site` requires an existing site id
+and each site may have only one binding. `config` is validated by the provider
+plugin: OIDC accepts `client_id`, optional `scopes`, `extra_claims` and
+`auto_provision`. `secrets` accepts declared fields such as `client_secret`
+(max 1024 characters); unknown fields are rejected. Duplicate provider/consumer
+targets answer `400`; an already-bound site answers `409 conflict`.
+
+### GET /auth-center/bindings/{binding_id}
+
+Return one binding in the list shape with masked secrets.
+
+### PUT /auth-center/bindings/{binding_id}
+
+Update `enabled`, `config` and/or `secrets`; provider and consumer target are
+immutable. Secret round-trip: omitted keeps stored, `"***"` keeps a stored
+secret (refused with `400` when none exists), `""` clears, any other value
+replaces. Config and merged secrets are revalidated by the provider plugin.
+Updating a binding or its secrets invalidates that binding's unfinished login
+flows.
+
+### DELETE /auth-center/bindings/{binding_id}
+
+Delete a binding, its secret rows and any unfinished login flows. Success
+returns `{ "deleted": true }`.
+
+### POST /auth-center/bindings/{binding_id}/test
+
+Validate the binding configuration/secrets and run the provider connection
+test. Returns `{ "ok": true, "kind", "details" }`; upstream failures answer
+`502 bad_gateway` without leaking secrets.
+
+### GET /auth-center/consumers/site/{site_id}/bindings
+
+Return enabled site bindings for the current site as minimal items (`id`,
+`provider_id`, `provider_name`, `provider_kind`). Requires site read access
+(owner or administrator), matching `GET /sites/{site_id}/oidc`.
+
+### GET /auth-center/consumers/console/bindings
+
+Return enabled console bindings as minimal items; administrators only.
+
+### GET /auth-center/consumers/portal/bindings
+
+Return enabled portal bindings as minimal items; administrators only.
+
+### Unified authentication platform OIDC Provider facade
+
+The platform's loopback listener (default `127.0.0.1:9082`, configurable with
+`PINGWAF_AUTH_CENTER_ADDR`) publishes the OIDC Provider facade under
+`{public_url}/auth-center`. Downstream clients use one binding's derived
+`client_id` (`binding-{consumer_kind}-{binding_id}`) and derived client secret;
+the upstream provider plugin (OIDC) is hidden behind these endpoints.
+Login state is one-time, cookie-bound and PKCE S256 protected; authorization
+codes are short-lived and consumed atomically. The listener is loopback-only;
+when a reverse proxy fronts it, it must overwrite `X-Real-IP` /
+`X-Forwarded-For` from the connection address (same trust boundary as the
+unified auth portal), otherwise client-supplied headers could bypass per-IP
+login/token rate limits.
+
+### GET /auth-center/.well-known/openid-configuration
+
+Return the OIDC discovery document with `issuer`
+`{public_url}/auth-center`, authorization/token/jwks endpoints, ES256 signing
+and S256 PKCE metadata. Returns `404` when the platform is disabled.
+
+### GET /auth-center/oauth2/authorize
+
+Start a browser login for a binding client. Requires `response_type=code`,
+`client_id`, an exact consumer `redirect_uri` (site: configured
+`site_oidc.redirect_url/redirect_path`; console:
+`{console_public_url}/api/v1/auth/oidc/{binding_id}/callback`; portal:
+`{portal_public_url}/login/oidc/callback`), scope containing `openid` and
+PKCE S256 `code_challenge`. Creates a single-use flow row and state cookie,
+then redirects to the upstream OIDC provider.
+
+### GET /auth-center/oauth2/callback
+
+Upstream OIDC callback. Validates state cookie and one-time flow row, exchanges
+the upstream code, validates the upstream ID token/nonce, filters claims by
+scope and configured `extra_claims`, stores a one-time platform authorization
+code and redirects back to the downstream `redirect_uri` with `code` and
+`state`.
+
+### POST /auth-center/oauth2/token
+
+Exchange a platform authorization code. Accepts form
+`grant_type=authorization_code`, `code`, `redirect_uri`, `code_verifier` and
+client credentials either via HTTP Basic or `client_id`/`client_secret` form
+fields. Validates the derived client credentials, exact redirect URI, S256 PKCE
+and atomically consumes the code once; returns `access_token`, `token_type`,
+`expires_in` and an ES256 `id_token` with platform `iss`/`aud`/`exp` and the
+binding's filtered claims.
+
+### GET /auth-center/oauth2/jwks
+
+Return the platform's ES256 signing JWK (`kty`, `crv`, `x`, `y`, `kid`, `alg`,
+`use`). Returns `404` when the platform is disabled.

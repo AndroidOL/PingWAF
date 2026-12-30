@@ -114,9 +114,19 @@ fn endpoint_ok(
 ) -> Result<Url, OidcError> {
     let url = Url::parse(raw)
         .map_err(|_| OidcError(format!("OIDC {label} is not a valid URL")))?;
-    if url.scheme() != "https" && !(allow_insecure && url.scheme() == "http") {
+    if url.scheme() == "http" {
+        if !allow_insecure
+            || !url
+                .host_str()
+                .is_some_and(crate::auth_center::settings::is_loopback_host)
+        {
+            return Err(OidcError(format!(
+                "OIDC {label} must use HTTPS (HTTP is only allowed for loopback when explicitly enabled)"
+            )));
+        }
+    } else if url.scheme() != "https" {
         return Err(OidcError(format!(
-            "OIDC {label} must use HTTPS (HTTP is only allowed when explicitly enabled)"
+            "OIDC {label} must use HTTPS (HTTP is only allowed for loopback when explicitly enabled)"
         )));
     }
     if !url.username().is_empty() || url.password().is_some() {
@@ -518,6 +528,20 @@ mod tests {
             false,
             "token_endpoint"
         )
+        .is_err());
+        assert!(endpoint_ok(
+            "http://127.0.0.1:8080/token",
+            true,
+            true,
+            "token_endpoint"
+        )
+        .is_ok());
+        assert!(endpoint_ok(
+            "http://[::1]:8080/token",
+            true,
+            true,
+            "token_endpoint"
+        )
         .is_ok());
     }
 
@@ -576,6 +600,45 @@ mod tests {
             "token_endpoint"
         )
         .is_err());
+    }
+
+    #[test]
+    fn discovery_endpoints_allow_http_only_for_loopback_hosts() {
+        let config = OidcClientConfig {
+            issuer: "http://127.0.0.1:18082".to_string(),
+            client_id: "client".to_string(),
+            client_secret: String::new(),
+            allow_insecure_http: true,
+            allow_private_network: true,
+        };
+        let mut discovery = Discovery {
+            issuer: "http://127.0.0.1:18082".to_string(),
+            authorization_endpoint: "http://127.0.0.1:18082/authorize".into(),
+            token_endpoint: "http://127.0.0.1:18082/token".into(),
+            jwks_uri: "http://127.0.0.1:18082/jwks".into(),
+            end_session_endpoint: None,
+        };
+        assert!(validate_discovery_endpoints(&config, &discovery).is_ok());
+        for (label, remote) in [
+            ("authorization_endpoint", "http://attacker.example/authorize"),
+            ("token_endpoint", "http://attacker.example/token"),
+            ("jwks_uri", "http://attacker.example/jwks"),
+        ] {
+            let mut mutated = discovery.clone();
+            match label {
+                "authorization_endpoint" => {
+                    mutated.authorization_endpoint = remote.into()
+                },
+                "token_endpoint" => mutated.token_endpoint = remote.into(),
+                _ => mutated.jwks_uri = remote.into(),
+            }
+            assert!(
+                validate_discovery_endpoints(&config, &mutated).is_err(),
+                "{label} must reject remote HTTP even when issuer is loopback"
+            );
+        }
+        discovery.token_endpoint = "https://idp.example.com/token".into();
+        assert!(validate_discovery_endpoints(&config, &discovery).is_ok());
     }
 
     #[test]

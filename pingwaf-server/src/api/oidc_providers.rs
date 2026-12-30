@@ -287,9 +287,20 @@ async fn update(
     let allow_private_network = payload
         .allow_private_network
         .unwrap_or(row.allow_private_network);
-    let issuer = match payload.issuer {
-        Some(submitted) => validate_issuer(&submitted, allow_private_network)?,
-        None => validate_issuer(&row.issuer, allow_private_network)?,
+    let issuer = match payload.issuer.as_deref() {
+        Some(submitted) => {
+            let normalized = validate_issuer_syntax(submitted)?;
+            let changed = normalized.trim_end_matches('/')
+                != row.issuer.trim_end_matches('/');
+            if changed {
+                validate_issuer_network_policy(
+                    &normalized,
+                    allow_private_network,
+                )?;
+            }
+            normalized
+        },
+        None => row.issuer.trim_end_matches('/').to_string(),
     };
     let mut client_id = row.client_id.clone();
     if let Some(submitted) = payload.client_id {
@@ -485,10 +496,7 @@ fn validate_name(name: &str) -> Result<String, ApiError> {
 /// The slash is stripped rather than rejected: the discovery URL is built by
 /// appending `/.well-known/openid-configuration`, and the plugin strips it
 /// too, so accepting both spellings here keeps one form in the database.
-fn validate_issuer(
-    issuer: &str,
-    allow_private_network: bool,
-) -> Result<String, ApiError> {
+fn validate_issuer_syntax(issuer: &str) -> Result<String, ApiError> {
     let issuer = issuer.trim();
     if issuer.is_empty() || issuer.len() > MAX_ISSUER_LEN {
         return Err(ApiError::BadRequest(format!(
@@ -505,6 +513,23 @@ fn validate_issuer(
             "issuer must be an absolute http(s) URL".to_string(),
         ));
     }
+    if parsed.host_str().is_none() {
+        return Err(ApiError::BadRequest(
+            "issuer must include a host".to_string(),
+        ));
+    }
+    Ok(issuer.trim_end_matches('/').to_string())
+}
+
+fn validate_issuer_network_policy(
+    issuer: &str,
+    allow_private_network: bool,
+) -> Result<(), ApiError> {
+    let parsed: reqwest::Url = issuer.parse().map_err(|_| {
+        ApiError::BadRequest(
+            "issuer must be an absolute http(s) URL".to_string(),
+        )
+    })?;
     let host = parsed.host_str().ok_or_else(|| {
         ApiError::BadRequest("issuer must include a host".to_string())
     })?;
@@ -514,7 +539,16 @@ fn validate_issuer(
         "issuer",
     )
     .map_err(ApiError::BadRequest)?;
-    Ok(issuer.trim_end_matches('/').to_string())
+    Ok(())
+}
+
+fn validate_issuer(
+    issuer: &str,
+    allow_private_network: bool,
+) -> Result<String, ApiError> {
+    let normalized = validate_issuer_syntax(issuer)?;
+    validate_issuer_network_policy(&normalized, allow_private_network)?;
+    Ok(normalized)
 }
 
 fn validate_client_id(client_id: &str) -> Result<String, ApiError> {
@@ -585,6 +619,19 @@ mod tests {
         assert!(validate_issuer("idp.test", false).is_err());
         assert!(validate_issuer("ftp://idp.test", false).is_err());
         assert!(validate_issuer("", false).is_err());
+    }
+
+    #[test]
+    fn issuer_syntax_and_network_policy_are_separate() {
+        assert!(validate_issuer_syntax("https://192.168.1.10").is_ok());
+        assert!(
+            validate_issuer_network_policy("https://192.168.1.10", false)
+                .is_err()
+        );
+        assert!(
+            validate_issuer_network_policy("https://192.168.1.10", true).is_ok()
+        );
+        assert!(validate_issuer_syntax("not-a-url").is_err());
     }
 
     #[test]

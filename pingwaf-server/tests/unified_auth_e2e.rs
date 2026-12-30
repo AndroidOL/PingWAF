@@ -863,6 +863,65 @@ async fn unified_auth_end_to_end_and_negative_security_cases() {
         rejected_toggle.text()
     );
 
+    // A private issuer can be kept while its private-network authorization is
+    // revoked through the update API.
+    let private_provider_resp = admin_call(
+        &api,
+        &admin_token,
+        Method::POST,
+        "/oidc/providers",
+        Some(json!({
+            "name": format!("E2E Private Revoke {short}"),
+            "allow_private_network": true,
+            "issuer": "https://192.168.1.10",
+            "client_id": "ext-client",
+            "client_secret": "ext-secret",
+            "scopes": ["openid"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        private_provider_resp.status,
+        "create private provider: {}",
+        private_provider_resp.text()
+    );
+    let private_provider_id: Uuid = serde_json::from_value(
+        private_provider_resp.json()["id"].clone(),
+    )
+    .unwrap();
+    let revoked = admin_call(
+        &api,
+        &admin_token,
+        Method::PUT,
+        &format!("/oidc/providers/{private_provider_id}"),
+        Some(json!({"allow_private_network": false})),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        revoked.status,
+        "revoke private network: {}",
+        revoked.text()
+    );
+    assert_eq!(revoked.json()["allow_private_network"], json!(false));
+    let stored_private =
+        oidc_provider::Entity::find_by_id(private_provider_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(!stored_private.allow_private_network);
+    let delete_private = admin_call(
+        &api,
+        &admin_token,
+        Method::DELETE,
+        &format!("/oidc/providers/{private_provider_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, delete_private.status);
+
     let settings_resp = admin_call(
         &api,
         &admin_token,

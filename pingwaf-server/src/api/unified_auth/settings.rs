@@ -10,9 +10,10 @@ use chrono::Utc;
 use ring::hmac;
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -111,121 +112,123 @@ pub(super) async fn update_settings(
     admin: AdminUser,
     Json(payload): Json<UpdateUnifiedAuthRequest>,
 ) -> Result<Json<UnifiedAuthView>, ApiError> {
-    let mut settings = load_settings_or_default(&state).await?;
-    let previous_settings = settings.clone();
-    let was_enabled = settings.enabled;
+    let txn = state.db.begin().await?;
+    let mut started_portal = false;
+    let tx_result = async {
+        // Lock order: unified_auth settings row, then the selected provider.
+        // Provider update/delete acquire the same settings lock before the
+        // provider row, so a portal selection and a concurrent provider
+        // disable/delete serialize instead of validating stale state.
+        let settings_row = lock_settings_row(&txn).await?;
+        let mut settings = parse_settings_row(&settings_row)?;
+        let previous_settings = settings.clone();
+        let was_enabled = settings.enabled;
 
-    if let Some(domain) = payload.domain {
-        let normalized = normalize_public_url(&domain)?;
-        if normalized != settings.public_url {
-            settings.public_url = normalized;
+        if let Some(domain) = payload.domain {
+            let normalized = normalize_public_url(&domain)?;
+            if normalized != settings.public_url {
+                settings.public_url = normalized;
+            }
         }
-    }
-    if let Some(enabled) = payload.enabled {
-        settings.enabled = enabled;
-    }
-    if let Some(auth_mode) = payload.auth_mode {
-        let mode = auth_mode.trim().to_ascii_lowercase();
-        if !matches!(mode.as_str(), "local" | "oidc" | "both") {
-            return Err(ApiError::BadRequest(
-                "auth_mode must be local, oidc or both".to_string(),
-            ));
+        if let Some(enabled) = payload.enabled {
+            settings.enabled = enabled;
         }
-        settings.auth_mode = mode;
-    }
-    if let Some(provider_id) = payload.provider_id {
-        settings.provider_id = provider_id;
-    }
-
-    if settings.enabled {
-        if settings.public_url.is_empty() {
-            return Err(ApiError::BadRequest(
-                "domain is required when unified auth is enabled".to_string(),
-            ));
-        }
-        if settings.auth_mode.is_empty() {
-            settings.auth_mode = "both".to_string();
-        }
-        if settings.allows_oidc() {
-            let provider_id = settings.provider_id.ok_or_else(|| {
-                ApiError::BadRequest(
-                    "provider_id is required when OIDC login is enabled"
-                        .to_string(),
-                )
-            })?;
-            if provider_id == *BUILTIN_PROVIDER_ID {
+        if let Some(auth_mode) = payload.auth_mode {
+            let mode = auth_mode.trim().to_ascii_lowercase();
+            if !matches!(mode.as_str(), "local" | "oidc" | "both") {
                 return Err(ApiError::BadRequest(
-                    "the unified auth provider cannot be used as the external IdP"
+                    "auth_mode must be local, oidc or both".to_string(),
+                ));
+            }
+            settings.auth_mode = mode;
+        }
+        if let Some(provider_id) = payload.provider_id {
+            settings.provider_id = provider_id;
+        }
+
+        if settings.enabled {
+            if settings.public_url.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "domain is required when unified auth is enabled"
                         .to_string(),
                 ));
             }
-            let provider = oidc_provider::Entity::find_by_id(provider_id)
-                .one(&state.db)
-                .await?
-                .ok_or_else(|| {
+            if settings.auth_mode.is_empty() {
+                settings.auth_mode = "both".to_string();
+            }
+            if settings.allows_oidc() {
+                let provider_id = settings.provider_id.ok_or_else(|| {
                     ApiError::BadRequest(
-                        "the selected OIDC provider does not exist".to_string(),
+                        "provider_id is required when OIDC login is enabled"
+                            .to_string(),
                     )
                 })?;
-            if !provider.enabled {
-                return Err(ApiError::BadRequest(
-                    "the selected OIDC provider is disabled".to_string(),
-                ));
+                if provider_id == *BUILTIN_PROVIDER_ID {
+                    return Err(ApiError::BadRequest(
+                        "the unified auth provider cannot be used as the external IdP"
+                            .to_string(),
+                    ));
+                }
+                let provider = oidc_provider::Entity::find_by_id(provider_id)
+                    .lock_shared()
+                    .one(&txn)
+                    .await?
+                    .ok_or_else(|| {
+                        ApiError::BadRequest(
+                            "the selected OIDC provider does not exist"
+                                .to_string(),
+                        )
+                    })?;
+                if !provider.enabled {
+                    return Err(ApiError::BadRequest(
+                        "the selected OIDC provider is disabled".to_string(),
+                    ));
+                }
+                validate_external_idp_issuer(&provider.issuer)?;
             }
-            validate_external_idp_issuer(&provider.issuer)?;
         }
-    }
 
-    ensure_portal_material(&mut settings)?;
-    if was_enabled && !settings.enabled {
-        let sites = active_unified_sites(&state).await?;
-        if !sites.is_empty() {
-            return Err(ApiError::Conflict(format!(
-                "{} site(s) still use the unified auth provider; switch or disable their OIDC gate first",
-                sites.len()
-            )));
+        ensure_portal_material(&mut settings)?;
+        if was_enabled && !settings.enabled {
+            let sites = active_unified_sites_in(&txn).await?;
+            if !sites.is_empty() {
+                return Err(ApiError::Conflict(format!(
+                    "{} site(s) still use the unified auth provider; switch or disable their OIDC gate first",
+                    sites.len()
+                )));
+            }
         }
-    }
-    ensure_builtin_provider_name_available(&state).await?;
-    // Bind the listener before touching the database so a port conflict leaves
-    // the stored configuration untouched. The settings row and the generated
-    // built-in provider are written in one transaction, so a partial save (or
-    // keeping sessions from a disabled login mode) is impossible.
-    let mut started_portal = false;
-    if settings.enabled {
-        started_portal =
-            state.unified_auth.ensure_started(&state).await.map_err(
-                |message| {
+        ensure_builtin_provider_name_available(&txn).await?;
+        // Bind the listener before touching the database so a port conflict
+        // leaves the stored configuration untouched. The settings row and the
+        // generated built-in provider are written in the same transaction as
+        // the validation above.
+        if settings.enabled {
+            started_portal = state
+                .unified_auth
+                .ensure_started(&state)
+                .await
+                .map_err(|message| {
                     ApiError::Internal(format!(
                         "could not start unified auth portal: {message}"
                     ))
-                },
-            )?;
-    }
-    let txn = match state.db.begin().await {
-        Ok(txn) => txn,
-        Err(err) => {
-            if started_portal {
-                state.unified_auth.stop().await;
-            }
-            return Err(err.into());
-        },
-    };
-    let tx_result = async {
+                })?;
+        }
         save_settings(&txn, &settings).await?;
         upsert_builtin_provider(&txn, &settings).await?;
         revoke_disallowed_sessions(&txn, &previous_settings, &settings).await?;
-        Ok::<(), ApiError>(())
+        Ok::<PortalSettings, ApiError>(settings)
     }
     .await;
-    match tx_result {
-        Ok(()) => {
+    let settings = match tx_result {
+        Ok(settings) => {
             if let Err(err) = txn.commit().await {
                 if started_portal {
                     state.unified_auth.stop().await;
                 }
                 return Err(err.into());
             }
+            settings
         },
         Err(err) => {
             let _ = txn.rollback().await;
@@ -234,7 +237,7 @@ pub(super) async fn update_settings(
             }
             return Err(err);
         },
-    }
+    };
     if !settings.enabled {
         state.unified_auth.stop().await;
     }
@@ -499,10 +502,10 @@ fn ensure_portal_material(
     Ok(())
 }
 
-async fn ensure_builtin_provider_name_available(
-    state: &AppState,
+async fn ensure_builtin_provider_name_available<C: ConnectionTrait>(
+    db: &C,
 ) -> Result<(), ApiError> {
-    let rows = oidc_provider::Entity::find().all(&state.db).await?;
+    let rows = oidc_provider::Entity::find().all(db).await?;
     for row in rows {
         if row.id != *BUILTIN_PROVIDER_ID
             && row.name.eq_ignore_ascii_case(BUILTIN_PROVIDER_NAME)
@@ -520,6 +523,12 @@ pub(crate) fn is_reserved_builtin_provider_name(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case(BUILTIN_PROVIDER_NAME)
 }
 
+fn parse_settings_row(
+    row: &instance_setting::Model,
+) -> Result<PortalSettings, ApiError> {
+    serde_json::from_str(&row.value).map_err(ApiError::internal_generic)
+}
+
 async fn load_settings_by_db<C: ConnectionTrait>(
     db: &C,
 ) -> Result<PortalSettings, ApiError> {
@@ -529,7 +538,49 @@ async fn load_settings_by_db<C: ConnectionTrait>(
     let Some(row) = row else {
         return Ok(PortalSettings::default());
     };
-    serde_json::from_str(&row.value).map_err(ApiError::internal_generic)
+    parse_settings_row(&row)
+}
+
+/// Ensures the unified-auth settings row exists and locks it for the rest of
+/// the transaction. Used by every path that changes a provider the portal may
+/// reference, so settings/provider checks share one lock order.
+async fn lock_settings_row<C: ConnectionTrait>(
+    db: &C,
+) -> Result<instance_setting::Model, ApiError> {
+    let insert = instance_setting::ActiveModel {
+        key: Set(SETTINGS_KEY.to_string()),
+        value: Set(serde_json::to_string(&PortalSettings::default())
+            .map_err(ApiError::internal_generic)?),
+        updated_at: Set(Utc::now()),
+    };
+    let conflict = OnConflict::column(instance_setting::Column::Key)
+        .do_nothing()
+        .to_owned();
+    match instance_setting::Entity::insert(insert)
+        .on_conflict(conflict)
+        .exec(db)
+        .await
+    {
+        Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {},
+        Err(err) => return Err(err.into()),
+    }
+    instance_setting::Entity::find_by_id(SETTINGS_KEY)
+        .lock_exclusive()
+        .one(db)
+        .await?
+        .ok_or_else(|| {
+            ApiError::Internal(
+                "unified auth settings row could not be locked".to_string(),
+            )
+        })
+}
+
+/// Locks the unified-auth settings row in the caller's transaction.
+pub(crate) async fn lock_unified_auth_settings<C: ConnectionTrait>(
+    db: &C,
+) -> Result<(), ApiError> {
+    lock_settings_row(db).await?;
+    Ok(())
 }
 
 pub(crate) async fn enabled_in_db(
@@ -752,11 +803,13 @@ fn uses_unified_auth(
 /// Sites that currently enforce the unified-auth portal: enabled OIDC gates
 /// whose mode includes the provider flow. Disabled sites and local-only gates
 /// that happen to retain the built-in provider id are not included.
-async fn active_unified_sites(state: &AppState) -> Result<Vec<Uuid>, ApiError> {
+async fn active_unified_sites_in<C: ConnectionTrait>(
+    db: &C,
+) -> Result<Vec<Uuid>, ApiError> {
     let rows = site_oidc::Entity::find()
         .filter(site_oidc::Column::ProviderId.eq(*BUILTIN_PROVIDER_ID))
         .order_by_asc(site_oidc::Column::SiteId)
-        .all(&state.db)
+        .all(db)
         .await?;
     Ok(rows
         .into_iter()
@@ -765,6 +818,10 @@ async fn active_unified_sites(state: &AppState) -> Result<Vec<Uuid>, ApiError> {
         })
         .map(|row| row.site_id)
         .collect())
+}
+
+async fn active_unified_sites(state: &AppState) -> Result<Vec<Uuid>, ApiError> {
+    active_unified_sites_in(&state.db).await
 }
 
 #[cfg(test)]

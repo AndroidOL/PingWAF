@@ -1582,22 +1582,76 @@ mod tests {
 
         let spec = spec_for("oidc_providers").expect("catalogued");
         let columns = BTreeMap::from([
-            ("id".to_string(), ColumnInfo { nullable: false, default: None }),
-            ("name".to_string(), ColumnInfo { nullable: false, default: None }),
-            ("enabled".to_string(), ColumnInfo { nullable: false, default: None }),
+            (
+                "id".to_string(),
+                ColumnInfo {
+                    nullable: false,
+                    default: None,
+                },
+            ),
+            (
+                "name".to_string(),
+                ColumnInfo {
+                    nullable: false,
+                    default: None,
+                },
+            ),
+            (
+                "enabled".to_string(),
+                ColumnInfo {
+                    nullable: false,
+                    default: None,
+                },
+            ),
             (
                 "allow_private_network".to_string(),
-                ColumnInfo { nullable: false, default: None },
+                ColumnInfo {
+                    nullable: false,
+                    default: None,
+                },
             ),
-            ("issuer".to_string(), ColumnInfo { nullable: false, default: None }),
-            ("client_id".to_string(), ColumnInfo { nullable: false, default: None }),
+            (
+                "issuer".to_string(),
+                ColumnInfo {
+                    nullable: false,
+                    default: None,
+                },
+            ),
+            (
+                "client_id".to_string(),
+                ColumnInfo {
+                    nullable: false,
+                    default: None,
+                },
+            ),
             (
                 "client_secret".to_string(),
-                ColumnInfo { nullable: false, default: None },
+                ColumnInfo {
+                    nullable: false,
+                    default: None,
+                },
             ),
-            ("scopes".to_string(), ColumnInfo { nullable: false, default: None }),
-            ("created_at".to_string(), ColumnInfo { nullable: false, default: None }),
-            ("updated_at".to_string(), ColumnInfo { nullable: false, default: None }),
+            (
+                "scopes".to_string(),
+                ColumnInfo {
+                    nullable: false,
+                    default: None,
+                },
+            ),
+            (
+                "created_at".to_string(),
+                ColumnInfo {
+                    nullable: false,
+                    default: None,
+                },
+            ),
+            (
+                "updated_at".to_string(),
+                ColumnInfo {
+                    nullable: false,
+                    default: None,
+                },
+            ),
         ]);
         let id = Uuid::new_v4();
         let old_row = json!({

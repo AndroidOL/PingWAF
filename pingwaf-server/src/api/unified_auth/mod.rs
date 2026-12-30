@@ -45,9 +45,10 @@ use self::web::text_response;
 
 pub(crate) use settings::{
     configure_builtin_provider, enabled_in_db,
-    is_reserved_builtin_provider_name, provider_is_active_external_idp,
-    provider_is_referenced, revoke_provider_sessions, site_client_id,
-    site_client_secret, validate_external_idp_issuer,
+    is_reserved_builtin_provider_name, lock_unified_auth_settings,
+    provider_is_active_external_idp, provider_is_referenced,
+    revoke_provider_sessions, site_client_id, site_client_secret,
+    validate_external_idp_issuer,
 };
 pub use settings::{UnifiedAuthView, UpdateUnifiedAuthRequest};
 

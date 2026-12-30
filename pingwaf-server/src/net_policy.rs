@@ -13,30 +13,83 @@ use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
-use crate::notify::login_anomaly;
+fn ipv4_special_use(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    a == 0 // 0.0.0.0/8 "this network"
+        || (a == 169 && b == 254) // 169.254.0.0/16 link-local
+        || (224..=239).contains(&a) // 224.0.0.0/4 multicast
+        || a >= 240 // 240.0.0.0/4 reserved, includes broadcast
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 TEST-NET-1
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 deprecated 6to4 relay
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 TEST-NET-2
+        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 TEST-NET-3
+}
 
-fn blocked_special_ip(ip: IpAddr) -> bool {
+fn ipv6_special_use(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return ipv4_special_use(v4);
+    }
+    if ip.is_unspecified() || ip.is_unicast_link_local() || ip.is_multicast() {
+        return true;
+    }
+    let segments = ip.segments();
+    // ::/96 IPv4-compatible addresses are deprecated special-use addresses;
+    // :: (unspecified) and ::1 (loopback) are handled above/below.
+    let ipv4_compatible = segments[..6].iter().all(|segment| *segment == 0)
+        && (segments[6] != 0 || segments[7] > 1);
+    if ipv4_compatible {
+        return true;
+    }
+    // 100::/64 discard-only, 2001:2::/48 benchmarking, 2001:db8::/32
+    // documentation, 2001:10::/28 and 2001:20::/28 ORCHID, 3fff::/20
+    // documentation.
+    (segments[0] == 0x0100
+        && segments[1] == 0
+        && segments[2] == 0
+        && segments[3] == 0)
+        || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0)
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        || (segments[0] == 0x2001 && (0x0010..=0x002f).contains(&segments[1]))
+        || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
+}
+
+/// Addresses reserved for special purposes outside private-network opt-in.
+/// These are never valid identity-provider destinations, even when
+/// `allow_private_network` is enabled.
+fn is_special_use_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => ipv4_special_use(v4),
+        IpAddr::V6(v6) => ipv6_special_use(v6),
+    }
+}
+
+/// Private/loopback/CGNAT/ULA addresses that are reachable only when the
+/// operator explicitly enables private-network access. Kept independent from
+/// login-anomaly classification so the egress policy has one clear owner.
+fn is_private_network_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4 == Ipv4Addr::BROADCAST
+            let [a, b, _, _] = v4.octets();
+            a == 10
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || a == 127
+                || (a == 100 && (64..=127).contains(&b))
         },
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return blocked_special_ip(IpAddr::V4(v4));
+                return is_private_network_ip(IpAddr::V4(v4));
             }
-            v6.is_unicast_link_local()
-                || v6.is_unspecified()
-                || v6.is_multicast()
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
         },
     }
 }
 
 /// Cloud metadata endpoints that must stay unreachable even when the operator
 /// opts into private-network access. Link-local metadata (169.254.169.254 /
-/// fe80::/10) is covered by [`blocked_special_ip`]; the entries here are the
+/// fe80::/10) is covered by [`is_special_use_ip`]; the entries here are the
 /// non-link-local endpoints (Alibaba, Oracle, AWS IPv6 IMDS and ECS task
 /// metadata) that otherwise sit inside allowed private/CGNAT/ULA ranges.
 fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
@@ -60,13 +113,13 @@ fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
 
 /// Validates one resolved address against the identity provider egress policy.
 pub fn validate_ip(ip: IpAddr, allow_private: bool) -> Result<(), String> {
-    if blocked_special_ip(ip) || is_cloud_metadata_ip(ip) {
+    if is_special_use_ip(ip) || is_cloud_metadata_ip(ip) {
         return Err(
             "resolved address is link-local, cloud metadata or otherwise special"
                 .to_string(),
         );
     }
-    if !allow_private && login_anomaly::is_private(ip) {
+    if !allow_private && is_private_network_ip(ip) {
         return Err(
             "resolved address points at a private network (including loopback); enable allow_private_network explicitly"
                 .to_string(),
@@ -86,12 +139,28 @@ pub fn validate_host_literal(
             .map_err(|message| format!("{label}: {message}"))?;
         return Ok(());
     }
-    if !allow_private && login_anomaly::is_private_hostname(host) {
+    if !allow_private && is_internal_hostname(host) {
         return Err(format!(
             "{label} points at a private network; enable allow_private_network explicitly"
         ));
     }
     Ok(())
+}
+
+fn is_internal_hostname(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+        || host.ends_with(".lan")
+        || host.ends_with(".intranet")
+    {
+        return true;
+    }
+    !host.contains('.') && !host.contains(':')
 }
 
 /// Resolves `host` and validates every returned address. A single disallowed
@@ -219,6 +288,79 @@ mod tests {
     }
 
     #[test]
+    fn special_use_ranges_are_always_rejected() {
+        let always_blocked = [
+            "0.0.0.1",
+            "169.254.1.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "100::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "2001:10::1",
+            "2001:20::1",
+            "3fff::1",
+            "::10.0.0.1",
+            "::ffff:192.0.2.1",
+            "::ffff:198.18.0.1",
+            "::ffff:240.0.0.1",
+            "fe80::1",
+            "ff02::1",
+        ];
+        for raw in always_blocked {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                validate_ip(ip, true).is_err(),
+                "{raw} must stay blocked even with allow_private"
+            );
+            assert!(validate_ip(ip, false).is_err());
+        }
+    }
+
+    #[test]
+    fn private_ranges_remain_opt_in_only() {
+        let private = [
+            "10.0.0.5",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "::1",
+            "fd00::1",
+            "::ffff:10.0.0.5",
+        ];
+        for raw in private {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(validate_ip(ip, false).is_err(), "{raw} needs opt-in");
+            assert!(validate_ip(ip, true).is_ok(), "{raw} should be opt-in");
+        }
+        // Neighbouring global/boundary addresses are not caught by the
+        // special-use ranges.
+        for raw in [
+            "8.8.8.8",
+            "192.0.1.1",
+            "198.17.255.255",
+            "198.20.0.0",
+            "203.0.114.1",
+            "2001:4860:4860::8888",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(validate_ip(ip, false).is_ok(), "{raw} should be public");
+        }
+    }
+
+    #[test]
     fn public_hostname_resolving_to_private_is_rejected() {
         let addrs = [
             "10.0.0.5:443".parse::<SocketAddr>().unwrap(),
@@ -230,6 +372,71 @@ mod tests {
         assert!(
             validate_resolved_addrs("idp.example.com", &addrs, true).is_ok()
         );
+        // One private answer rejects the whole resolution, even beside a
+        // public address.
+        let mixed = [
+            "93.184.216.34:443".parse::<SocketAddr>().unwrap(),
+            "10.0.0.5:443".parse::<SocketAddr>().unwrap(),
+        ];
+        assert!(
+            validate_resolved_addrs("idp.example.com", &mixed, false).is_err()
+        );
+        assert!(
+            validate_resolved_addrs("idp.example.com", &mixed, true).is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_client_rejects_hostname_resolving_to_private() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hit_counter = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hit_counter.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        // "localhost" resolves to loopback. The guarded client must reject it
+        // during connection-time resolution before any request is sent.
+        let url = format!("http://localhost:{}/probe", addr.port());
+        let blocked = build_http_client(false, Duration::from_secs(5))
+            .unwrap()
+            .get(&url)
+            .send()
+            .await;
+        assert!(blocked.is_err(), "private DNS answer must be rejected");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "rejected hostname must not reach the target"
+        );
+
+        let allowed = build_http_client(true, Duration::from_secs(5))
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.text().await.unwrap(), "ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -105,9 +105,7 @@ mod tests {
                     == "00000000-0000-4000-8000-000000000001"
             })
             .unwrap();
-        assert!(legacy
-            .try_get::<bool>("", "allow_private_network")
-            .unwrap());
+        assert!(legacy.try_get::<bool>("", "allow_private_network").unwrap());
         let builtin = rows
             .iter()
             .find(|row| {

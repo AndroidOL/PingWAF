@@ -620,7 +620,10 @@ mod tests {
         };
         assert!(validate_discovery_endpoints(&config, &discovery).is_ok());
         for (label, remote) in [
-            ("authorization_endpoint", "http://attacker.example/authorize"),
+            (
+                "authorization_endpoint",
+                "http://attacker.example/authorize",
+            ),
             ("token_endpoint", "http://attacker.example/token"),
             ("jwks_uri", "http://attacker.example/jwks"),
         ] {

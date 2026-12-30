@@ -4837,7 +4837,11 @@ and the stored value is never echoed. `managed: true` marks the generated
 settings, cannot be edited or deleted through this API, and its display name
 is reserved. A provider selected as the unified-auth portal's external IdP
 cannot be disabled while the portal actively uses it and cannot be deleted
-until that selection is cleared (both answer `409 conflict`).
+until that selection is cleared (both answer `409 conflict`). `allow_private_network`
+is an opt-in for the legacy unified-auth portal's control-plane connection to
+this provider when it is selected as the portal's external IdP; site OIDC
+data-plane gateway configuration does not read this field, and
+`console_oidc_providers` has its own separate switch.
 
 ### POST /oidc/providers
 
@@ -4856,13 +4860,17 @@ access explicit, while the built-in managed provider stays `false` and re-runnin
 the migration never overwrites a later opt-out. Old configuration snapshots
 that omit the column restore with `true` for new rows (or keep the live row's
 value). Private-network access is applied consistently to discovery, token
-exchange and JWKS; link-local and cloud metadata endpoints stay blocked even
-when it is enabled. `issuer` address literals require `allow_private_network`
-when private, and the shared OIDC client validates the configured issuer plus
-every discovery endpoint (authorization, token, JWKS) with the same policy
-before connecting, in addition to the connection-time DNS resolver validation
-and IP pinning. For the legacy portal external OIDC path, HTTP endpoints remain
-loopback-only even when the issuer is loopback HTTP (`allow_insecure_http`).
+exchange and JWKS on the legacy portal external OIDC path; it does not alter
+site OIDC data-plane clients. Link-local, cloud metadata and special-use
+addresses (including `0.0.0.0/8`, `192.0.0.0/24`, TEST-NET ranges,
+`198.18.0.0/15`, `240.0.0.0/4`, IPv6 documentation/benchmarking/ORCHID ranges,
+multicast and link-local) stay blocked even when it is enabled. `issuer`
+address literals require `allow_private_network` when private, and the shared
+OIDC client validates the configured issuer plus every discovery endpoint
+(authorization, token, JWKS) with the same policy before connecting, in
+addition to the connection-time DNS resolver validation and IP pinning. For
+the legacy portal external OIDC path, HTTP endpoints remain loopback-only even
+when the issuer is loopback HTTP (`allow_insecure_http`).
 
 **Request:**
 ```json
@@ -7344,7 +7352,11 @@ resolved address at connection time and pin the connection to it, so DNS
 rebinding cannot bypass the network policy. Even when `allow_private_network` is
 enabled, cloud metadata endpoints (including `169.254.169.254`,
 `100.100.100.200`, `192.0.0.192`, `fd00:ec2::254`, `fd20:ce::254` and their
-IPv4-mapped forms) are always rejected.
+IPv4-mapped forms) and special-use ranges (`0.0.0.0/8`, `192.0.0.0/24`,
+`192.0.2.0/24`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`,
+`240.0.0.0/4`, `2001:db8::/32`, benchmarking/documentation/ORCHID IPv6
+ranges, multicast and link-local) are always rejected; RFC 1918, loopback,
+CGNAT and IPv6 ULA remain opt-in private ranges.
 
 The authentication-center tables (`auth_center_settings`, `auth_providers`,
 `auth_provider_bindings`, `auth_binding_secrets`, `auth_center_flows`,

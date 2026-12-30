@@ -22,8 +22,9 @@ use axum::Router;
 use std::collections::HashMap;
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -253,6 +254,11 @@ async fn update(
         ));
     }
     let txn = state.db.begin().await?;
+    // Lock order: unified_auth settings row, then the provider row. The
+    // settings update path uses the same order and locks a selected provider
+    // shared, so a concurrent selection cannot observe a stale enabled/issuer
+    // value while this update commits.
+    crate::api::unified_auth::lock_unified_auth_settings(&txn).await?;
     let row = oidc_provider::Entity::find_by_id(id)
         .lock_exclusive()
         .one(&txn)
@@ -400,9 +406,15 @@ async fn destroy(
                 .to_string(),
         ));
     }
-    let row = load(&state, id).await?;
+    let txn = state.db.begin().await?;
+    crate::api::unified_auth::lock_unified_auth_settings(&txn).await?;
+    let row = oidc_provider::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("provider not found".to_string()))?;
 
-    if crate::api::unified_auth::provider_is_referenced(&state.db, id).await? {
+    if crate::api::unified_auth::provider_is_referenced(&txn, id).await? {
         return Err(ApiError::Conflict(
             "the unified auth portal still selects this provider as its external IdP; clear or change that selection first"
                 .to_string(),
@@ -412,7 +424,7 @@ async fn destroy(
     // Refuse while sites still point here. The foreign key is `SET NULL`, so
     // the delete would succeed and leave each site silently unconfigured —
     // a state only someone who went looking would notice.
-    let sites = referencing_sites(&state, id).await?;
+    let sites = referencing_sites_in(&txn, id).await?;
     if !sites.is_empty() {
         return Err(ApiError::Conflict(format!(
             "{} site(s) still use this provider; point them elsewhere first",
@@ -421,9 +433,8 @@ async fn destroy(
     }
 
     let name = row.name.clone();
-    oidc_provider::Entity::delete_by_id(id)
-        .exec(&state.db)
-        .await?;
+    oidc_provider::Entity::delete_by_id(id).exec(&txn).await?;
+    txn.commit().await?;
     tracing::info!(
         provider_id = %id,
         provider = %name,
@@ -438,10 +449,17 @@ async fn referencing_sites(
     state: &AppState,
     provider_id: Uuid,
 ) -> Result<Vec<Uuid>, ApiError> {
+    referencing_sites_in(&state.db, provider_id).await
+}
+
+async fn referencing_sites_in<C: ConnectionTrait>(
+    db: &C,
+    provider_id: Uuid,
+) -> Result<Vec<Uuid>, ApiError> {
     let rows = site_oidc::Entity::find()
         .filter(site_oidc::Column::ProviderId.eq(provider_id))
         .order_by_asc(site_oidc::Column::SiteId)
-        .all(&state.db)
+        .all(db)
         .await?;
     Ok(rows.into_iter().map(|row| row.site_id).collect())
 }
@@ -628,9 +646,8 @@ mod tests {
             validate_issuer_network_policy("https://192.168.1.10", false)
                 .is_err()
         );
-        assert!(
-            validate_issuer_network_policy("https://192.168.1.10", true).is_ok()
-        );
+        assert!(validate_issuer_network_policy("https://192.168.1.10", true)
+            .is_ok());
         assert!(validate_issuer_syntax("not-a-url").is_err());
     }
 

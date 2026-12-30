@@ -288,6 +288,7 @@ fn portal_bucket_for(
         ("GET", "/oauth2/authorize") => {
             Some(("sso_oidc_authorize", SSO_AUTHORIZE))
         },
+        ("POST", "/auth-center/login") => Some(("auth_center_login", LOGIN)),
         ("GET", "/auth-center/oauth2/authorize") => {
             Some(("auth_center_authorize", SSO_AUTHORIZE))
         },
@@ -509,6 +510,11 @@ mod tests {
     #[test]
     fn auth_center_endpoints_share_the_portal_rate_limits() {
         assert_eq!(
+            portal_bucket_for(&axum::http::Method::POST, "/auth-center/login")
+                .map(|(bucket, _)| bucket),
+            Some("auth_center_login")
+        );
+        assert_eq!(
             portal_bucket_for(
                 &axum::http::Method::GET,
                 "/auth-center/oauth2/authorize"
@@ -532,6 +538,36 @@ mod tests {
             .map(|(bucket, _)| bucket),
             Some("auth_center_token")
         );
+    }
+
+    #[tokio::test]
+    async fn auth_center_login_is_rate_limited_through_the_portal_middleware() {
+        let app = Router::new()
+            .route("/auth-center/login", post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(portal_rate_limit));
+        let peer = "198.51.100.77";
+        for _ in 0..LOGIN.limit {
+            let response = app
+                .clone()
+                .oneshot(request(
+                    axum::http::Method::POST,
+                    "/auth-center/login",
+                    peer,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let response = app
+            .oneshot(request(
+                axum::http::Method::POST,
+                "/auth-center/login",
+                peer,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().get(header::RETRY_AFTER).is_some());
     }
 
     #[test]

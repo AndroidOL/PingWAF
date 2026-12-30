@@ -1,0 +1,846 @@
+//! Built-in OAuth2 provider plugin.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+use super::{
+    AuthProviderPlugin, ExternalIdentity, LoginCallbackContext, LoginStart,
+    PluginFieldInfo, StartLoginContext,
+};
+use crate::net_policy;
+
+const KIND: &str = "oauth2";
+const MAX_URL_LEN: usize = 1024;
+const MAX_CLIENT_ID_LEN: usize = 255;
+const MAX_CLIENT_SECRET_LEN: usize = 1024;
+const MAX_SCOPES: usize = 32;
+const MAX_SCOPE_LEN: usize = 128;
+const MAX_CLAIM_NAME_LEN: usize = 256;
+const DEFAULT_SCOPES: [&str; 3] = ["openid", "email", "profile"];
+const SECRET_FIELDS: [&str; 1] = ["client_secret"];
+const MAX_RESPONSE_BYTES: usize = 1_048_576;
+
+pub struct OAuth2Plugin;
+
+impl OAuth2Plugin {
+    fn parse_provider_config(config: &Value) -> Result<Value, String> {
+        let obj = config
+            .as_object()
+            .ok_or_else(|| "config must be a JSON object".to_string())?;
+        reject_unknown_keys(
+            obj,
+            &[
+                "issuer",
+                "authorization_endpoint",
+                "token_endpoint",
+                "userinfo_endpoint",
+                "allow_private_network",
+                "allow_insecure_http",
+            ],
+        )?;
+        let allow_private = optional_bool(obj, "allow_private_network", false)?;
+        let allow_insecure = optional_bool(obj, "allow_insecure_http", false)?;
+        if allow_insecure && !allow_private {
+            return Err("allow_insecure_http requires allow_private_network"
+                .to_string());
+        }
+        let issuer = match obj.get("issuer") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(raw)) => {
+                let value = raw.trim().trim_end_matches('/');
+                if value.is_empty() {
+                    String::new()
+                } else {
+                    validate_url(
+                        value,
+                        allow_private,
+                        allow_insecure,
+                        "issuer",
+                    )?
+                }
+            },
+            Some(_) => return Err("issuer must be a string".to_string()),
+        };
+        let authorization_endpoint = required_url(
+            obj,
+            "authorization_endpoint",
+            allow_private,
+            allow_insecure,
+        )?;
+        let token_endpoint =
+            required_url(obj, "token_endpoint", allow_private, allow_insecure)?;
+        let userinfo_endpoint = required_url(
+            obj,
+            "userinfo_endpoint",
+            allow_private,
+            allow_insecure,
+        )?;
+        Ok(json!({
+            "issuer": issuer,
+            "authorization_endpoint": authorization_endpoint,
+            "token_endpoint": token_endpoint,
+            "userinfo_endpoint": userinfo_endpoint,
+            "allow_private_network": allow_private,
+            "allow_insecure_http": allow_insecure,
+        }))
+    }
+
+    fn parse_binding_config(config: &Value) -> Result<Value, String> {
+        let obj = config
+            .as_object()
+            .ok_or_else(|| "config must be a JSON object".to_string())?;
+        reject_unknown_keys(
+            obj,
+            &[
+                "client_id",
+                "scopes",
+                "subject_claim",
+                "email_claim",
+                "name_claim",
+                "extra_claims",
+                "auto_provision",
+            ],
+        )?;
+        let client_id = obj
+            .get("client_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "client_id is required".to_string())?;
+        if client_id.len() > MAX_CLIENT_ID_LEN {
+            return Err(format!(
+                "client_id must be at most {MAX_CLIENT_ID_LEN} characters"
+            ));
+        }
+        let scopes = match obj.get("scopes") {
+            None | Some(Value::Null) => DEFAULT_SCOPES
+                .iter()
+                .map(|scope| scope.to_string())
+                .collect(),
+            Some(value) => normalize_scopes(value)?,
+        };
+        let subject_claim = optional_claim_name(obj, "subject_claim", "sub")?;
+        let email_claim = optional_claim_name(obj, "email_claim", "email")?;
+        let name_claim = optional_claim_name(obj, "name_claim", "name")?;
+        let extra_claims = normalize_extra_claims(obj.get("extra_claims"))?;
+        let auto_provision = optional_bool(obj, "auto_provision", false)?;
+        Ok(json!({
+            "client_id": client_id,
+            "scopes": scopes,
+            "subject_claim": subject_claim,
+            "email_claim": email_claim,
+            "name_claim": name_claim,
+            "extra_claims": extra_claims,
+            "auto_provision": auto_provision,
+        }))
+    }
+
+    fn validate_secrets(
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        for key in secrets.keys() {
+            if !SECRET_FIELDS.contains(&key.as_str()) {
+                return Err(format!("unknown secret field '{key}' for oauth2"));
+            }
+        }
+        if let Some(secret) = secrets.get("client_secret") {
+            if secret.len() > MAX_CLIENT_SECRET_LEN {
+                return Err(format!(
+                    "client_secret must be at most {MAX_CLIENT_SECRET_LEN} characters"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl AuthProviderPlugin for OAuth2Plugin {
+    fn kind(&self) -> &'static str {
+        KIND
+    }
+
+    fn display_name(&self) -> &'static str {
+        "OAuth 2.0"
+    }
+
+    fn fields(&self) -> Vec<PluginFieldInfo> {
+        vec![
+            PluginFieldInfo {
+                key: "issuer",
+                scope: "provider",
+                input: "text",
+                required: false,
+                secret: false,
+                default: None,
+            },
+            PluginFieldInfo {
+                key: "authorization_endpoint",
+                scope: "provider",
+                input: "text",
+                required: true,
+                secret: false,
+                default: None,
+            },
+            PluginFieldInfo {
+                key: "token_endpoint",
+                scope: "provider",
+                input: "text",
+                required: true,
+                secret: false,
+                default: None,
+            },
+            PluginFieldInfo {
+                key: "userinfo_endpoint",
+                scope: "provider",
+                input: "text",
+                required: true,
+                secret: false,
+                default: None,
+            },
+            PluginFieldInfo {
+                key: "allow_private_network",
+                scope: "provider",
+                input: "boolean",
+                required: false,
+                secret: false,
+                default: Some(json!(false)),
+            },
+            PluginFieldInfo {
+                key: "allow_insecure_http",
+                scope: "provider",
+                input: "boolean",
+                required: false,
+                secret: false,
+                default: Some(json!(false)),
+            },
+            PluginFieldInfo {
+                key: "client_id",
+                scope: "binding",
+                input: "text",
+                required: true,
+                secret: false,
+                default: None,
+            },
+            PluginFieldInfo {
+                key: "client_secret",
+                scope: "binding",
+                input: "text",
+                required: false,
+                secret: true,
+                default: None,
+            },
+            PluginFieldInfo {
+                key: "scopes",
+                scope: "binding",
+                input: "scopes",
+                required: false,
+                secret: false,
+                default: Some(json!(DEFAULT_SCOPES)),
+            },
+            PluginFieldInfo {
+                key: "subject_claim",
+                scope: "binding",
+                input: "text",
+                required: false,
+                secret: false,
+                default: Some(json!("sub")),
+            },
+            PluginFieldInfo {
+                key: "email_claim",
+                scope: "binding",
+                input: "text",
+                required: false,
+                secret: false,
+                default: Some(json!("email")),
+            },
+            PluginFieldInfo {
+                key: "name_claim",
+                scope: "binding",
+                input: "text",
+                required: false,
+                secret: false,
+                default: Some(json!("name")),
+            },
+            PluginFieldInfo {
+                key: "extra_claims",
+                scope: "binding",
+                input: "text_list",
+                required: false,
+                secret: false,
+                default: Some(json!([])),
+            },
+            PluginFieldInfo {
+                key: "auto_provision",
+                scope: "binding",
+                input: "boolean",
+                required: false,
+                secret: false,
+                default: Some(json!(false)),
+            },
+        ]
+    }
+
+    fn secret_fields(&self) -> &'static [&'static str] {
+        &SECRET_FIELDS
+    }
+
+    fn validate_provider_config(
+        &self,
+        config: &Value,
+    ) -> Result<Value, String> {
+        Self::parse_provider_config(config)
+    }
+
+    fn validate_binding_config(
+        &self,
+        config: &Value,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<Value, String> {
+        Self::validate_secrets(secrets)?;
+        Self::parse_binding_config(config)
+    }
+
+    async fn test_connection(
+        &self,
+        provider_config: &Value,
+        binding_config: Option<&Value>,
+        secrets: Option<&BTreeMap<String, String>>,
+    ) -> Result<Value, String> {
+        let provider = Self::parse_provider_config(provider_config)?;
+        if let Some(config) = binding_config {
+            Self::parse_binding_config(config)?;
+        }
+        if let Some(secrets) = secrets {
+            Self::validate_secrets(secrets)?;
+        }
+        let authorization_endpoint = provider["authorization_endpoint"]
+            .as_str()
+            .unwrap_or_default();
+        let allow_private =
+            provider["allow_private_network"].as_bool().unwrap_or(false);
+        let client = http_client(allow_private)?;
+        let response = client
+            .get(authorization_endpoint)
+            .send()
+            .await
+            .map_err(|err| format!("OAuth2 connection failed: {err}"))?;
+        let status = response.status();
+        if status.as_u16() == 404 || status.is_server_error() {
+            return Err(format!(
+                "authorization endpoint returned HTTP {}",
+                status.as_u16()
+            ));
+        }
+        Ok(json!({
+            "authorization_endpoint": provider["authorization_endpoint"],
+            "token_endpoint": provider["token_endpoint"],
+            "userinfo_endpoint": provider["userinfo_endpoint"],
+            "reachable": true,
+            "status": status.as_u16(),
+        }))
+    }
+
+    async fn start_login(
+        &self,
+        provider_config: &Value,
+        binding_config: &Value,
+        secrets: &BTreeMap<String, String>,
+        ctx: &StartLoginContext<'_>,
+    ) -> Result<LoginStart, String> {
+        let provider = Self::parse_provider_config(provider_config)?;
+        Self::validate_secrets(secrets)?;
+        let binding = Self::parse_binding_config(binding_config)?;
+        let mut url = url::Url::parse(
+            provider["authorization_endpoint"]
+                .as_str()
+                .unwrap_or_default(),
+        )
+        .map_err(|_| "Invalid OAuth2 authorization endpoint".to_string())?;
+        let verifier = random_url_token(32);
+        let challenge =
+            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let scopes = binding["scopes"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("response_type", "code")
+                .append_pair(
+                    "client_id",
+                    binding["client_id"].as_str().unwrap_or_default(),
+                )
+                .append_pair("redirect_uri", ctx.redirect_uri)
+                .append_pair("state", ctx.state)
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256");
+            if !scopes.is_empty() {
+                pairs.append_pair("scope", &scopes);
+            }
+        }
+        Ok(LoginStart {
+            redirect_url: url.to_string(),
+            pkce_verifier: Some(verifier),
+        })
+    }
+
+    async fn complete_login(
+        &self,
+        provider_config: &Value,
+        binding_config: &Value,
+        secrets: &BTreeMap<String, String>,
+        ctx: &LoginCallbackContext<'_>,
+    ) -> Result<ExternalIdentity, String> {
+        let provider = Self::parse_provider_config(provider_config)?;
+        Self::validate_secrets(secrets)?;
+        let binding = Self::parse_binding_config(binding_config)?;
+        let client_id = binding["client_id"].as_str().unwrap_or_default();
+        let client_secret = secrets
+            .get("client_secret")
+            .map(String::as_str)
+            .unwrap_or_default();
+        let token_endpoint =
+            provider["token_endpoint"].as_str().unwrap_or_default();
+        let userinfo_endpoint =
+            provider["userinfo_endpoint"].as_str().unwrap_or_default();
+        let allow_private =
+            provider["allow_private_network"].as_bool().unwrap_or(false);
+        let http = http_client(allow_private)?;
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", ctx.code),
+            ("redirect_uri", ctx.redirect_uri),
+            ("client_id", client_id),
+            ("code_verifier", ctx.pkce_verifier),
+        ];
+        let response = if client_secret.is_empty() {
+            http.post(token_endpoint).form(&form).send().await
+        } else {
+            let basic = http
+                .post(token_endpoint)
+                .basic_auth(client_id, Some(client_secret))
+                .form(&form)
+                .send()
+                .await;
+            match basic {
+                Ok(resp) if resp.status().is_success() => Ok(resp),
+                Ok(_) => {
+                    form.push(("client_secret", client_secret));
+                    http.post(token_endpoint).form(&form).send().await
+                },
+                Err(err) => Err(err),
+            }
+        }
+        .map_err(|_| "OAuth2 token request failed".to_string())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "OAuth2 token endpoint returned HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        let token_bytes = limited_body(response)
+            .await
+            .map_err(|_| "OAuth2 token response is invalid".to_string())?;
+        let token_json: Value = serde_json::from_slice(&token_bytes)
+            .map_err(|_| "OAuth2 token response is not JSON".to_string())?;
+        let access_token = token_json
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                "OAuth2 token response has no access_token".to_string()
+            })?;
+        let response = http
+            .get(userinfo_endpoint)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|_| "OAuth2 userinfo request failed".to_string())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "OAuth2 userinfo endpoint returned HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        let userinfo_bytes = limited_body(response)
+            .await
+            .map_err(|_| "OAuth2 userinfo response is invalid".to_string())?;
+        let userinfo: Value = serde_json::from_slice(&userinfo_bytes)
+            .map_err(|_| "OAuth2 userinfo response is not JSON".to_string())?;
+        let Some(claims_obj) = userinfo.as_object() else {
+            return Err("OAuth2 userinfo response is not an object".to_string());
+        };
+        let subject_claim = binding["subject_claim"].as_str().unwrap_or("sub");
+        let email_claim = binding["email_claim"].as_str().unwrap_or("email");
+        let name_claim = binding["name_claim"].as_str().unwrap_or("name");
+        let subject =
+            claim_string(claims_obj, subject_claim).ok_or_else(|| {
+                "OAuth2 userinfo response has no subject claim".to_string()
+            })?;
+        let email = claim_string(claims_obj, email_claim);
+        let name = claim_string(claims_obj, name_claim);
+        let mut claims = claims_obj.clone();
+        claims.insert("sub".to_string(), Value::String(subject.clone()));
+        if let Some(email) = email.as_ref() {
+            claims.insert("email".to_string(), Value::String(email.clone()));
+        }
+        if let Some(name) = name.as_ref() {
+            claims.insert("name".to_string(), Value::String(name.clone()));
+        }
+        Ok(ExternalIdentity {
+            subject,
+            issuer: Some(provider_issuer(&provider)),
+            email,
+            name,
+            claims,
+        })
+    }
+}
+
+fn provider_issuer(provider: &Value) -> String {
+    let configured = provider["issuer"].as_str().unwrap_or_default().trim();
+    if !configured.is_empty() {
+        return configured.to_string();
+    }
+    provider["authorization_endpoint"]
+        .as_str()
+        .and_then(|raw| url::Url::parse(raw).ok())
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_default()
+}
+
+fn http_client(allow_private: bool) -> Result<reqwest::Client, String> {
+    net_policy::build_http_client(allow_private, Duration::from_secs(10))
+}
+
+async fn limited_body(
+    mut response: reqwest::Response,
+) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "response read failed".to_string())?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err("response is too large".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn claim_string(claims: &Map<String, Value>, key: &str) -> Option<String> {
+    claims
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn random_url_token(bytes: usize) -> String {
+    let data: Vec<u8> = (0..bytes).map(|_| rand::random::<u8>()).collect();
+    URL_SAFE_NO_PAD.encode(data)
+}
+
+fn reject_unknown_keys(
+    obj: &Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), String> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("unknown config field '{key}'"));
+        }
+    }
+    Ok(())
+}
+
+fn optional_bool(
+    obj: &Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+
+fn required_url(
+    obj: &Map<String, Value>,
+    key: &str,
+    allow_private: bool,
+    allow_insecure: bool,
+) -> Result<String, String> {
+    let raw = obj
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{key} is required"))?;
+    validate_url(raw, allow_private, allow_insecure, key)
+}
+
+fn validate_url(
+    raw: &str,
+    allow_private: bool,
+    allow_insecure: bool,
+    label: &str,
+) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > MAX_URL_LEN {
+        return Err(format!("{label} must be 1-{MAX_URL_LEN} characters"));
+    }
+    let url = url::Url::parse(raw)
+        .map_err(|_| format!("{label} must be an absolute http(s) URL"))?;
+    let scheme = url.scheme();
+    if scheme != "https" && !(allow_insecure && scheme == "http") {
+        return Err(format!(
+            "{label} must use https; http requires allow_insecure_http"
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("{label} must not contain credentials"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(format!("{label} must not contain a query or fragment"));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("{label} has no host"))?;
+    validate_host(host, allow_private, label)?;
+    Ok(raw.to_string())
+}
+
+fn validate_host(
+    host: &str,
+    allow_private: bool,
+    label: &str,
+) -> Result<(), String> {
+    net_policy::validate_host_literal(host, allow_private, label)
+}
+
+fn normalize_scopes(value: &Value) -> Result<Vec<String>, String> {
+    let Some(items) = value.as_array() else {
+        return Err("scopes must be an array of strings".to_string());
+    };
+    if items.len() > MAX_SCOPES {
+        return Err(format!("at most {MAX_SCOPES} scopes are supported"));
+    }
+    let mut scopes: Vec<String> = vec!["openid".to_string()];
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            return Err("scopes must be an array of strings".to_string());
+        };
+        let scope = raw.trim();
+        if scope.is_empty() {
+            continue;
+        }
+        if scope.len() > MAX_SCOPE_LEN {
+            return Err(format!(
+                "scope must be at most {MAX_SCOPE_LEN} characters"
+            ));
+        }
+        if scope.contains(char::is_whitespace) {
+            return Err(format!("scope '{scope}' must not contain whitespace"));
+        }
+        if !scopes.contains(&scope.to_string()) {
+            scopes.push(scope.to_string());
+        }
+    }
+    Ok(scopes)
+}
+
+fn normalize_extra_claims(
+    value: Option<&Value>,
+) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = value.as_array() else {
+        return Err("extra_claims must be an array of strings".to_string());
+    };
+    if items.len() > 64 {
+        return Err("at most 64 extra_claims are supported".to_string());
+    }
+    let mut claims = Vec::new();
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            return Err("extra_claims must be an array of strings".to_string());
+        };
+        let claim = raw.trim();
+        if claim.is_empty() {
+            continue;
+        }
+        if claim.len() > MAX_CLAIM_NAME_LEN {
+            return Err(
+                "extra claim names must be at most 256 characters".to_string()
+            );
+        }
+        if !claims.contains(&claim.to_string()) {
+            claims.push(claim.to_string());
+        }
+    }
+    Ok(claims)
+}
+
+fn optional_claim_name(
+    obj: &Map<String, Value>,
+    key: &str,
+    default: &str,
+) -> Result<String, String> {
+    let value = match obj.get(key) {
+        None | Some(Value::Null) => default.to_string(),
+        Some(Value::String(raw)) => raw.trim().to_string(),
+        Some(_) => return Err(format!("{key} must be a string")),
+    };
+    if value.is_empty() || value.len() > MAX_CLAIM_NAME_LEN {
+        return Err(format!("{key} must be 1-{MAX_CLAIM_NAME_LEN} characters"));
+    }
+    if value.bytes().any(|byte| !(0x21..=0x7e).contains(&byte)) {
+        return Err(format!(
+            "{key} must not contain whitespace or control characters"
+        ));
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plugin() -> OAuth2Plugin {
+        OAuth2Plugin
+    }
+
+    fn provider() -> Value {
+        json!({
+            "authorization_endpoint": "https://idp.example.com/authorize",
+            "token_endpoint": "https://idp.example.com/token",
+            "userinfo_endpoint": "https://idp.example.com/userinfo",
+        })
+    }
+
+    #[test]
+    fn provider_config_requires_all_endpoints_and_normalizes_defaults() {
+        let config = plugin().validate_provider_config(&provider()).unwrap();
+        assert_eq!(config["allow_private_network"], false);
+        assert_eq!(config["allow_insecure_http"], false);
+        assert_eq!(config["issuer"], "");
+
+        let mut missing = provider();
+        missing.as_object_mut().unwrap().remove("userinfo_endpoint");
+        assert!(plugin()
+            .validate_provider_config(&missing)
+            .unwrap_err()
+            .contains("userinfo_endpoint is required"));
+    }
+
+    #[test]
+    fn provider_config_rejects_unsafe_endpoints() {
+        let p = plugin();
+        for (endpoint, expected) in [
+            ("http://idp.example.com/authorize", "allow_insecure_http"),
+            ("https://10.0.0.5/authorize", "private network"),
+            ("https://169.254.169.254/authorize", "link-local"),
+            ("https://u:p@idp.example.com/authorize", "credentials"),
+            ("https://idp.example.com/authorize?x=1", "query"),
+        ] {
+            let mut config = provider();
+            config["authorization_endpoint"] = json!(endpoint);
+            let err = p.validate_provider_config(&config).unwrap_err();
+            assert!(err.contains(expected), "{endpoint}: {err}");
+        }
+        let mut private = provider();
+        private["authorization_endpoint"] = json!("https://10.0.0.5/authorize");
+        private["allow_private_network"] = json!(true);
+        assert!(p.validate_provider_config(&private).is_ok());
+    }
+
+    #[test]
+    fn binding_config_supports_custom_claims_and_secret_bounds() {
+        let p = plugin();
+        let config = p
+            .validate_binding_config(
+                &json!({
+                    "client_id": "client",
+                    "scopes": ["read:user", "email", "email"],
+                    "subject_claim": "id",
+                    "extra_claims": ["groups"],
+                }),
+                &BTreeMap::from([(
+                    "client_secret".to_string(),
+                    "s3cret".to_string(),
+                )]),
+            )
+            .unwrap();
+        assert_eq!(config["client_id"], "client");
+        assert_eq!(config["scopes"], json!(["openid", "read:user", "email"]));
+        assert_eq!(config["subject_claim"], "id");
+        assert_eq!(config["email_claim"], "email");
+        assert_eq!(config["extra_claims"], json!(["groups"]));
+
+        let mut secrets = BTreeMap::new();
+        secrets.insert("client_secret".to_string(), "x".repeat(1025));
+        assert!(p
+            .validate_binding_config(&json!({"client_id": "client"}), &secrets)
+            .unwrap_err()
+            .contains("at most 1024"));
+    }
+
+    #[test]
+    fn binding_config_rejects_bad_claims_and_unknown_fields() {
+        let p = plugin();
+        assert!(p
+            .validate_binding_config(
+                &json!({"client_id": "client", "subject_claim": "a b"}),
+                &BTreeMap::new()
+            )
+            .is_err());
+        assert!(p
+            .validate_binding_config(
+                &json!({"client_id": "client", "unknown": 1}),
+                &BTreeMap::new()
+            )
+            .unwrap_err()
+            .contains("unknown config field"));
+        assert!(p
+            .validate_binding_config(
+                &json!({"client_id": "client", "scopes": ["bad scope"]}),
+                &BTreeMap::new()
+            )
+            .unwrap_err()
+            .contains("whitespace"));
+    }
+
+    #[test]
+    fn provider_issuer_falls_back_to_authorization_origin() {
+        let issued = provider_issuer(&json!({
+            "issuer": "",
+            "authorization_endpoint": "https://idp.example.com/oauth/authorize?x=1"
+        }));
+        assert_eq!(issued, "https://idp.example.com");
+        let configured = provider_issuer(&json!({
+            "issuer": "https://issuer.example.com",
+            "authorization_endpoint": "https://idp.example.com/authorize"
+        }));
+        assert_eq!(configured, "https://issuer.example.com");
+    }
+}

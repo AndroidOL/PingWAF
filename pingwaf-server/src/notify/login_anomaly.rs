@@ -173,15 +173,17 @@ pub struct GeoInfo {
 
 /// The shared HTTP client for online geo lookups: short timeout, no
 /// redirects, deliberately separate from the notification manager's client.
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default()
-    })
+fn http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::net_policy::build_http_client(
+                false,
+                std::time::Duration::from_secs(5),
+            )
+            .ok()
+        })
+        .as_ref()
 }
 
 /// The mmdb file the upload endpoint maintains.
@@ -462,7 +464,13 @@ async fn lookup_online(
             ..GeoInfo::default()
         };
     }
-    let parsed = match http_client().get(&url).send().await {
+    let Some(client) = http_client() else {
+        return GeoInfo {
+            source: crate::models::geo_source::UNKNOWN,
+            ..GeoInfo::default()
+        };
+    };
+    let parsed = match client.get(&url).send().await {
         Ok(response) => response.json::<OnlineGeo>().await.ok(),
         Err(_) => None,
     };

@@ -51,6 +51,33 @@ pub struct LoginStart {
     pub pkce_verifier: Option<String>,
 }
 
+/// Error returned by credential-form authentication, distinguishing a wrong
+/// username/password from an unavailable upstream directory or network error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CredentialAuthError {
+    /// Username or password was rejected by the identity source.
+    InvalidCredentials,
+    /// The identity source could not be reached or answered incorrectly.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for CredentialAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidCredentials => f.write_str("invalid credentials"),
+            Self::Unavailable(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for CredentialAuthError {}
+
+impl From<String> for CredentialAuthError {
+    fn from(message: String) -> Self {
+        Self::Unavailable(message)
+    }
+}
+
 /// How a provider plugin authenticates a browser user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginMode {
@@ -165,11 +192,11 @@ pub trait AuthProviderPlugin: Send + Sync {
         _secrets: &BTreeMap<String, String>,
         _username: &str,
         _password: &str,
-    ) -> Result<ExternalIdentity, String> {
-        Err(format!(
+    ) -> Result<ExternalIdentity, CredentialAuthError> {
+        Err(CredentialAuthError::Unavailable(format!(
             "provider kind '{}' does not support credential login",
             self.kind()
-        ))
+        )))
     }
 }
 

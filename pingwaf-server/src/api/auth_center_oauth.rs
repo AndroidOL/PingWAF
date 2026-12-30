@@ -28,8 +28,8 @@ use crate::api::rate_limit;
 use crate::api::state::AppState;
 use crate::auth_center::runtime;
 use crate::auth_center::{
-    plugin_for, ExternalIdentity, LoginCallbackContext, LoginMode,
-    StartLoginContext,
+    plugin_for, CredentialAuthError, ExternalIdentity, LoginCallbackContext,
+    LoginMode, StartLoginContext,
 };
 use crate::models::{
     auth_center_code, auth_center_flow, auth_center_setting, auth_provider,
@@ -39,6 +39,8 @@ use crate::models::{
 const STATE_COOKIE_BASE: &str = "pingwaf_auth_center_state";
 const FLOW_TTL_SECONDS: i64 = 600;
 const CODE_TTL_SECONDS: i64 = 120;
+const MAX_CREDENTIAL_USERNAME_BYTES: usize = 256;
+const MAX_CREDENTIAL_PASSWORD_BYTES: usize = 1024;
 
 /// Router served on the center's loopback listener.
 pub fn oauth_router() -> Router<AppState> {
@@ -1668,21 +1670,11 @@ async fn login_submit(
             Err(response) => return response,
         };
     let username = form.username.trim();
-    if username.is_empty() || form.password.is_empty() {
-        return html_response(
-            StatusCode::UNAUTHORIZED,
-            render_login_page(
-                &loaded.provider,
-                flow_token,
-                "Invalid username or password",
-            ),
-        );
-    }
-    if state
-        .auth_center_runtime
-        .credential_login_locked(loaded.binding.id, username)
+    if username.is_empty()
+        || form.password.is_empty()
+        || username.len() > MAX_CREDENTIAL_USERNAME_BYTES
+        || form.password.len() > MAX_CREDENTIAL_PASSWORD_BYTES
     {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         return html_response(
             StatusCode::UNAUTHORIZED,
             render_login_page(
@@ -1703,17 +1695,12 @@ async fn login_submit(
         )
         .await
     {
-        Ok(identity) => {
-            state
-                .auth_center_runtime
-                .clear_credential_failures(loaded.binding.id, username);
-            identity
-        },
-        Err(err) => {
-            state
-                .auth_center_runtime
-                .record_credential_failure(loaded.binding.id, username);
-            tracing::warn!(error = %err, "unified authentication platform credential login failed");
+        Ok(identity) => identity,
+        Err(CredentialAuthError::InvalidCredentials) => {
+            tracing::debug!(
+                binding_id = %loaded.binding.id,
+                "unified authentication platform credential login rejected"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             return html_response(
                 StatusCode::UNAUTHORIZED,
@@ -1722,6 +1709,17 @@ async fn login_submit(
                     flow_token,
                     "Invalid username or password",
                 ),
+            );
+        },
+        Err(CredentialAuthError::Unavailable(err)) => {
+            tracing::warn!(
+                error = %err,
+                binding_id = %loaded.binding.id,
+                "unified authentication platform credential provider unavailable"
+            );
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "Identity provider unavailable",
             );
         },
     };

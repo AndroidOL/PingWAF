@@ -44,14 +44,26 @@ async fn oauth2_authorize() -> impl IntoResponse {
 
 async fn oauth2_token(
     Form(form): Form<HashMap<String, String>>,
-) -> Json<Value> {
-    if form.get("code").map(String::as_str) == Some("oauth2-code")
-        && form.contains_key("code_verifier")
+) -> impl IntoResponse {
+    if form.get("code").map(String::as_str) != Some("oauth2-code")
+        || !form.contains_key("code_verifier")
     {
-        Json(json!({"access_token": "oauth2-access"}))
-    } else {
-        Json(json!({"error": "invalid_grant"}))
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant"})),
+        );
     }
+    if form.get("client_secret").map(String::as_str) != Some("oauth-secret") {
+        // Forces the client to fall back from Basic to client_secret_post once.
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_client"})),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({"access_token": "oauth2-access"})),
+    )
 }
 
 async fn oauth2_userinfo(headers: HeaderMap) -> impl IntoResponse {
@@ -214,13 +226,15 @@ fn ldap_result_op(tag: u8, code: u8) -> Vec<u8> {
     ber_tlv(tag, &content)
 }
 
-fn ldap_search_entry_op() -> Vec<u8> {
-    let attrs = [
-        ("uid", "alice"),
+fn ldap_search_entry_op(include_subject: bool) -> Vec<u8> {
+    let mut attrs = vec![
         ("mail", "alice@example.com"),
         ("cn", "Alice LDAP"),
         ("memberOf", "cn=staff,ou=groups,dc=example,dc=com"),
     ];
+    if include_subject {
+        attrs.insert(0, ("uid", "alice"));
+    }
     let mut attr_list = Vec::new();
     for (name, value) in attrs {
         let mut vals = ber_octet(value);
@@ -254,7 +268,19 @@ fn parse_bind(content: &[u8]) -> Option<(String, String)> {
     ))
 }
 
-async fn handle_ldap_client(mut stream: tokio::net::TcpStream) {
+#[derive(Clone, Copy)]
+enum LdapStubMode {
+    Normal,
+    MultipleEntries,
+    MissingSubject,
+    StartTlsReject,
+    BindTimeout,
+}
+
+async fn handle_ldap_client(
+    mut stream: tokio::net::TcpStream,
+    mode: LdapStubMode,
+) {
     while let Some(body) = read_ber_frame(&mut stream).await {
         let mut idx = 0;
         let Some((id_tag, id_bytes)) = read_tlv(&body, &mut idx) else {
@@ -269,6 +295,12 @@ async fn handle_ldap_client(mut stream: tokio::net::TcpStream) {
         };
         match op_tag {
             0x60 => {
+                if matches!(mode, LdapStubMode::BindTimeout) {
+                    // Accept the connection but never answer the bind response.
+                    tokio::time::sleep(std::time::Duration::from_secs(60))
+                        .await;
+                    break;
+                }
                 let ok = match parse_bind(op_content) {
                     Some((dn, password)) => {
                         (dn.is_empty() && password.is_empty())
@@ -286,13 +318,27 @@ async fn handle_ldap_client(mut stream: tokio::net::TcpStream) {
                 }
             },
             0x63 => {
-                let entry = ldap_message(msg_id, ldap_search_entry_op());
+                let include_subject =
+                    !matches!(mode, LdapStubMode::MissingSubject);
+                let entry =
+                    ldap_message(msg_id, ldap_search_entry_op(include_subject));
                 let done = ldap_message(msg_id, ldap_result_op(0x65, 0));
-                if stream.write_all(&entry).await.is_err()
-                    || stream.write_all(&done).await.is_err()
+                if stream.write_all(&entry).await.is_err() {
+                    break;
+                }
+                if matches!(mode, LdapStubMode::MultipleEntries)
+                    && stream.write_all(&entry).await.is_err()
                 {
                     break;
                 }
+                if stream.write_all(&done).await.is_err() {
+                    break;
+                }
+            },
+            0x77 if matches!(mode, LdapStubMode::StartTlsReject) => {
+                let response = ldap_message(msg_id, ldap_result_op(0x78, 2));
+                let _ = stream.write_all(&response).await;
+                break;
             },
             0x42 => break,
             _ => break,
@@ -300,12 +346,12 @@ async fn handle_ldap_client(mut stream: tokio::net::TcpStream) {
     }
 }
 
-async fn spawn_ldap_stub() -> String {
+async fn spawn_ldap_stub(mode: LdapStubMode) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(handle_ldap_client(stream));
+            tokio::spawn(handle_ldap_client(stream, mode));
         }
     });
     format!("ldap://{addr}")
@@ -445,6 +491,130 @@ fn parse_location(headers: &HeaderMap) -> url::Url {
             .expect("redirect location"),
     )
     .unwrap()
+}
+
+async fn insert_ldap_provider_binding(
+    db: &DatabaseConnection,
+    tag: &str,
+    suffix: &str,
+    ldap_url: &str,
+    start_tls: bool,
+) -> (Uuid, Uuid) {
+    let now = Utc::now();
+    let provider_id = Uuid::new_v4();
+    auth_provider::ActiveModel {
+        id: Set(provider_id),
+        name: Set(format!("ldap-{suffix}-{tag}")),
+        kind: Set("ldap".to_string()),
+        enabled: Set(true),
+        config: Set(json!({
+            "url": ldap_url,
+            "base_dn": "ou=people,dc=example,dc=com",
+            "user_filter": "(uid={username})",
+            "subject_attribute": "uid",
+            "email_attribute": "mail",
+            "name_attribute": "cn",
+            "group_attribute": "memberOf",
+            "start_tls": start_tls,
+            "allow_private_network": true,
+            "allow_insecure_ldap": true,
+        })),
+        config_version: Set(1),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    let binding_id = Uuid::new_v4();
+    auth_provider_binding::ActiveModel {
+        id: Set(binding_id),
+        provider_id: Set(provider_id),
+        consumer_kind: Set("console".to_string()),
+        consumer_id: Set(None),
+        enabled: Set(true),
+        config: Set(json!({
+            "bind_dn": "cn=svc,dc=example,dc=com",
+            "scopes": ["openid", "email", "profile"],
+            "extra_claims": ["groups"],
+        })),
+        config_version: Set(1),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    auth_binding_secret::ActiveModel {
+        binding_id: Set(binding_id),
+        field: Set("bind_password".to_string()),
+        value: Set("service-secret".to_string()),
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    (provider_id, binding_id)
+}
+
+async fn start_ldap_flow(
+    app: &Router,
+    binding_id: Uuid,
+    state_value: &str,
+) -> (String, String, String, String, String) {
+    let client_id = runtime::client_id_for_binding("console", binding_id);
+    let redirect =
+        format!("https://console.test/api/v1/auth/oidc/{binding_id}/callback");
+    let (verifier, challenge) = pkce_pair();
+    let (status, headers, body) = request(
+        app,
+        Method::GET,
+        &format!(
+            "/auth-center/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri={}&scope=openid%20email%20profile&state={state_value}&nonce=ldap-nonce&code_challenge={challenge}&code_challenge_method=S256",
+            urlencoding::encode(&redirect)
+        ),
+        vec![],
+        None,
+    )
+    .await;
+    assert!(
+        status.is_redirection(),
+        "authorize failed: {status} {}",
+        String::from_utf8_lossy(&body)
+    );
+    let login = parse_location(&headers);
+    let flow = login
+        .query_pairs()
+        .find_map(|(key, value)| (key == "flow").then_some(value.to_string()))
+        .expect("flow query");
+    let cookie = parse_cookie_header(&headers);
+    (client_id, redirect, verifier, flow, cookie)
+}
+
+async fn submit_ldap_login(
+    app: &Router,
+    flow: &str,
+    cookie: &str,
+    username: &str,
+    password: &str,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let body = format!(
+        "flow={}&csrf_token={}&username={}&password={}",
+        urlencoding::encode(flow),
+        urlencoding::encode(flow),
+        urlencoding::encode(username),
+        urlencoding::encode(password)
+    );
+    request(
+        app,
+        Method::POST,
+        "/auth-center/login",
+        vec![
+            ("cookie", cookie.to_string()),
+            ("origin", "https://auth.example.com".to_string()),
+        ],
+        Some(body),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -602,7 +772,7 @@ async fn oauth2_and_ldap_plugin_login_round_trips() {
     assert!(sub.ends_with(":bob"));
 
     // ── LDAP credential form flow ────────────────────────────────────────
-    let ldap_url = spawn_ldap_stub().await;
+    let ldap_url = spawn_ldap_stub(LdapStubMode::Normal).await;
     let ldap_provider = auth_provider::ActiveModel {
         id: Set(Uuid::new_v4()),
         name: Set(format!("ldap-{tag}")),
@@ -717,11 +887,12 @@ async fn oauth2_and_ldap_plugin_login_round_trips() {
     assert!(page.contains("name=\"password\""));
     assert!(!page.contains("service-secret"));
 
-    let form_body = |password: &str| {
+    let form_body = |username: &str, password: &str| {
         format!(
-            "flow={}&csrf_token={}&username=alice&password={}",
+            "flow={}&csrf_token={}&username={}&password={}",
             urlencoding::encode(&flow_token),
             urlencoding::encode(&flow_token),
+            urlencoding::encode(username),
             urlencoding::encode(password)
         )
     };
@@ -735,7 +906,7 @@ async fn oauth2_and_ldap_plugin_login_round_trips() {
             ("cookie", cookie.clone()),
             ("origin", "https://evil.example.com".to_string()),
         ],
-        Some(form_body("ldap-pass")),
+        Some(form_body("alice", "ldap-pass")),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -755,6 +926,38 @@ async fn oauth2_and_ldap_plugin_login_round_trips() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
+    // Overlong usernames and passwords are rejected generically before LDAP.
+    let (status, _, body) = request(
+        &app,
+        Method::POST,
+        "/auth-center/login",
+        vec![
+            ("cookie", cookie.clone()),
+            ("origin", "https://auth.example.com".to_string()),
+        ],
+        Some(form_body(&"u".repeat(257), "ldap-pass")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        String::from_utf8_lossy(&body).contains("Invalid username or password")
+    );
+    let (status, _, body) = request(
+        &app,
+        Method::POST,
+        "/auth-center/login",
+        vec![
+            ("cookie", cookie.clone()),
+            ("origin", "https://auth.example.com".to_string()),
+        ],
+        Some(form_body("alice", &"p".repeat(1025))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        String::from_utf8_lossy(&body).contains("Invalid username or password")
+    );
+
     // Wrong password returns a generic error and leaves the flow retryable.
     let (status, _, body) = request(
         &app,
@@ -764,7 +967,7 @@ async fn oauth2_and_ldap_plugin_login_round_trips() {
             ("cookie", cookie.clone()),
             ("origin", "https://auth.example.com".to_string()),
         ],
-        Some(form_body("wrong-password")),
+        Some(form_body("alice", "wrong-password")),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -781,7 +984,7 @@ async fn oauth2_and_ldap_plugin_login_round_trips() {
             ("cookie", cookie.clone()),
             ("origin", "https://auth.example.com".to_string()),
         ],
-        Some(form_body("ldap-pass")),
+        Some(form_body("alice", "ldap-pass")),
     )
     .await;
     assert!(
@@ -889,12 +1092,152 @@ async fn oauth2_and_ldap_plugin_login_round_trips() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(String::from_utf8_lossy(&body).contains("no longer valid"));
 
-    for binding_id in [oauth_binding_id, ldap_binding_id] {
+    // Multiple matching entries collapse to a generic authentication failure.
+    let multiple_url = spawn_ldap_stub(LdapStubMode::MultipleEntries).await;
+    let (multiple_provider, multiple_binding) = insert_ldap_provider_binding(
+        &db,
+        &tag,
+        "multiple",
+        &multiple_url,
+        false,
+    )
+    .await;
+    let (_, _, _, multiple_flow, multiple_cookie) =
+        start_ldap_flow(&app, multiple_binding, "ldap-multiple").await;
+    let (status, _, body) = submit_ldap_login(
+        &app,
+        &multiple_flow,
+        &multiple_cookie,
+        "alice",
+        "ldap-pass",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        String::from_utf8_lossy(&body).contains("Invalid username or password")
+    );
+
+    // Missing subject attribute falls back to the entry DN.
+    let missing_url = spawn_ldap_stub(LdapStubMode::MissingSubject).await;
+    let (missing_provider, missing_binding) = insert_ldap_provider_binding(
+        &db,
+        &tag,
+        "no-subject",
+        &missing_url,
+        false,
+    )
+    .await;
+    let (
+        missing_client_id,
+        missing_redirect,
+        missing_verifier,
+        missing_flow,
+        missing_cookie,
+    ) = start_ldap_flow(&app, missing_binding, "ldap-missing-subject").await;
+    let (status, headers, body) = submit_ldap_login(
+        &app,
+        &missing_flow,
+        &missing_cookie,
+        "alice",
+        "ldap-pass",
+    )
+    .await;
+    assert!(
+        status.is_redirection(),
+        "missing-subject login failed: {status} {}",
+        String::from_utf8_lossy(&body)
+    );
+    let missing_down = parse_location(&headers);
+    let missing_code = missing_down
+        .query_pairs()
+        .find_map(|(key, value)| (key == "code").then_some(value.to_string()))
+        .expect("code");
+    let (status, body) = exchange_center_code(
+        &app,
+        &master_secret,
+        missing_binding,
+        &missing_code,
+        &missing_redirect,
+        &missing_verifier,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let token_json: Value = serde_json::from_slice(&body).unwrap();
+    let missing_claims = decode_center_id_token(
+        &app,
+        token_json["id_token"].as_str().unwrap(),
+        &missing_client_id,
+    )
+    .await;
+    assert!(missing_claims["sub"]
+        .as_str()
+        .unwrap()
+        .ends_with(":uid=alice,ou=people,dc=example,dc=com"));
+
+    // StartTLS rejection fails closed instead of continuing without TLS.
+    let starttls_url = spawn_ldap_stub(LdapStubMode::StartTlsReject).await;
+    let (starttls_provider, starttls_binding) = insert_ldap_provider_binding(
+        &db,
+        &tag,
+        "starttls-reject",
+        &starttls_url,
+        true,
+    )
+    .await;
+    let (_, _, _, starttls_flow, starttls_cookie) =
+        start_ldap_flow(&app, starttls_binding, "ldap-starttls").await;
+    let (status, _, _) = submit_ldap_login(
+        &app,
+        &starttls_flow,
+        &starttls_cookie,
+        "alice",
+        "ldap-pass",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+    // A bind that never receives a response times out and returns upstream error.
+    let timeout_url = spawn_ldap_stub(LdapStubMode::BindTimeout).await;
+    let (timeout_provider, timeout_binding) = insert_ldap_provider_binding(
+        &db,
+        &tag,
+        "bind-timeout",
+        &timeout_url,
+        false,
+    )
+    .await;
+    let (_, _, _, timeout_flow, timeout_cookie) =
+        start_ldap_flow(&app, timeout_binding, "ldap-timeout").await;
+    let (status, _, _) = submit_ldap_login(
+        &app,
+        &timeout_flow,
+        &timeout_cookie,
+        "alice",
+        "ldap-pass",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+    for binding_id in [
+        oauth_binding_id,
+        ldap_binding_id,
+        multiple_binding,
+        missing_binding,
+        starttls_binding,
+        timeout_binding,
+    ] {
         let _ = auth_provider_binding::Entity::delete_by_id(binding_id)
             .exec(&db)
             .await;
     }
-    for provider_id in [oauth_provider.id, ldap_provider.id] {
+    for provider_id in [
+        oauth_provider.id,
+        ldap_provider.id,
+        multiple_provider,
+        missing_provider,
+        starttls_provider,
+        timeout_provider,
+    ] {
         let _ = auth_provider::Entity::delete_by_id(provider_id)
             .exec(&db)
             .await;

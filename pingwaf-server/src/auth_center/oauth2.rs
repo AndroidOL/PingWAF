@@ -330,6 +330,7 @@ impl AuthProviderPlugin for OAuth2Plugin {
             "authorization_endpoint": provider["authorization_endpoint"],
             "token_endpoint": provider["token_endpoint"],
             "userinfo_endpoint": provider["userinfo_endpoint"],
+            "check": "authorization_endpoint_reachability",
             "reachable": true,
             "status": status.as_u16(),
         }))
@@ -408,37 +409,61 @@ impl AuthProviderPlugin for OAuth2Plugin {
         let allow_private =
             provider["allow_private_network"].as_bool().unwrap_or(false);
         let http = http_client(allow_private)?;
-        let mut form = vec![
+        let form = vec![
             ("grant_type", "authorization_code"),
             ("code", ctx.code),
             ("redirect_uri", ctx.redirect_uri),
             ("client_id", client_id),
             ("code_verifier", ctx.pkce_verifier),
         ];
-        let response = if client_secret.is_empty() {
-            http.post(token_endpoint).form(&form).send().await
-        } else {
-            let basic = http
-                .post(token_endpoint)
-                .basic_auth(client_id, Some(client_secret))
-                .form(&form)
-                .send()
-                .await;
-            match basic {
-                Ok(resp) if resp.status().is_success() => Ok(resp),
-                Ok(_) => {
+        let response =
+            if client_secret.is_empty() {
+                http.post(token_endpoint)
+                    .form(&form)
+                    .send()
+                    .await
+                    .map_err(|_| "OAuth2 token request failed".to_string())?
+            } else {
+                let basic = http
+                    .post(token_endpoint)
+                    .basic_auth(client_id, Some(client_secret))
+                    .form(&form)
+                    .send()
+                    .await
+                    .map_err(|_| "OAuth2 token request failed".to_string())?;
+                if basic.status().is_success() {
+                    basic
+                } else {
+                    let status = basic.status();
+                    let bytes = limited_body(basic).await.map_err(|_| {
+                        "OAuth2 token response is invalid".to_string()
+                    })?;
+                    let error_code = serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        });
+                    if !allows_client_secret_post_fallback(
+                        status,
+                        error_code.as_deref(),
+                    ) {
+                        return Err(token_http_error(
+                            status,
+                            error_code.as_deref(),
+                        ));
+                    }
+                    let mut form = form.clone();
                     form.push(("client_secret", client_secret));
-                    http.post(token_endpoint).form(&form).send().await
-                },
-                Err(err) => Err(err),
-            }
-        }
-        .map_err(|_| "OAuth2 token request failed".to_string())?;
+                    http.post(token_endpoint).form(&form).send().await.map_err(
+                        |_| "OAuth2 token request failed".to_string(),
+                    )?
+                }
+            };
         if !response.status().is_success() {
-            return Err(format!(
-                "OAuth2 token endpoint returned HTTP {}",
-                response.status().as_u16()
-            ));
+            return Err(token_http_error(response.status(), None));
         }
         let token_bytes = limited_body(response)
             .await
@@ -496,6 +521,28 @@ impl AuthProviderPlugin for OAuth2Plugin {
             name,
             claims,
         })
+    }
+}
+
+fn allows_client_secret_post_fallback(
+    status: reqwest::StatusCode,
+    error_code: Option<&str>,
+) -> bool {
+    matches!(status.as_u16(), 400 | 401) && error_code == Some("invalid_client")
+}
+
+fn token_http_error(
+    status: reqwest::StatusCode,
+    error_code: Option<&str>,
+) -> String {
+    match error_code {
+        Some(code) => format!(
+            "OAuth2 token endpoint returned HTTP {} ({code})",
+            status.as_u16()
+        ),
+        None => {
+            format!("OAuth2 token endpoint returned HTTP {}", status.as_u16())
+        },
     }
 }
 
@@ -725,6 +772,143 @@ mod tests {
             "token_endpoint": "https://idp.example.com/token",
             "userinfo_endpoint": "https://idp.example.com/userinfo",
         })
+    }
+
+    async fn spawn_oauth2_unit_stub(app: axum::Router) -> String {
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    async fn oauth2_complete(base: &str) -> Result<ExternalIdentity, String> {
+        let provider = json!({
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "userinfo_endpoint": format!("{base}/userinfo"),
+            "allow_private_network": true,
+            "allow_insecure_http": true,
+        });
+        let binding = json!({
+            "client_id": "client",
+            "scopes": ["openid"],
+            "subject_claim": "sub",
+            "email_claim": "email",
+            "name_claim": "name",
+            "extra_claims": [],
+        });
+        let secrets = BTreeMap::from([(
+            "client_secret".to_string(),
+            "secret".to_string(),
+        )]);
+        let ctx = LoginCallbackContext {
+            code: "code",
+            redirect_uri: "https://cb.example.com/callback",
+            nonce: "nonce",
+            pkce_verifier: "verifier",
+        };
+        plugin()
+            .complete_login(&provider, &binding, &secrets, &ctx)
+            .await
+    }
+
+    #[tokio::test]
+    async fn token_429_and_500_do_not_fallback_to_client_secret_post() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_handler = attempts.clone();
+            let app = Router::new().route(
+                "/token",
+                post(move || {
+                    let attempts = attempts_handler.clone();
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        (status, Json(json!({"error": "server_error"})))
+                    }
+                }),
+            );
+            let base = spawn_oauth2_unit_stub(app).await;
+            let err = oauth2_complete(&base).await.unwrap_err();
+            assert!(
+                err.contains(&format!("HTTP {}", status.as_u16())),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                1,
+                "token request must not be retried with client_secret_post"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_userinfo_response_is_rejected() {
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        let app = Router::new()
+            .route(
+                "/token",
+                post(|| async {
+                    (StatusCode::OK, Json(json!({"access_token": "token"})))
+                }),
+            )
+            .route(
+                "/userinfo",
+                get(|| async {
+                    let blob = "x".repeat(1_100_000);
+                    (
+                        StatusCode::OK,
+                        Json(json!({"sub": "alice", "blob": blob})),
+                    )
+                }),
+            );
+        let base = spawn_oauth2_unit_stub(app).await;
+        let err = oauth2_complete(&base).await.unwrap_err();
+        assert!(err.contains("userinfo"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn token_fallback_only_for_explicit_invalid_client() {
+        use reqwest::StatusCode;
+        assert!(allows_client_secret_post_fallback(
+            StatusCode::BAD_REQUEST,
+            Some("invalid_client")
+        ));
+        assert!(allows_client_secret_post_fallback(
+            StatusCode::UNAUTHORIZED,
+            Some("invalid_client")
+        ));
+        assert!(!allows_client_secret_post_fallback(
+            StatusCode::BAD_REQUEST,
+            Some("invalid_grant")
+        ));
+        assert!(!allows_client_secret_post_fallback(
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("invalid_client")
+        ));
+        assert!(!allows_client_secret_post_fallback(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some("invalid_client")
+        ));
+        assert!(!allows_client_secret_post_fallback(
+            StatusCode::BAD_REQUEST,
+            None
+        ));
     }
 
     #[test]

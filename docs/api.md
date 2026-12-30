@@ -7408,9 +7408,15 @@ provider and issuer, filters claims and issues downstream OIDC tokens. It does
 Console/Portal/Site permissions — those remain consumer responsibilities. Do not
 use email as a cross-provider identity key; the same email from two providers
 remains a different `sub`. For OAuth2 bindings `subject_claim` must be a stable,
-unique identifier (not email or a display name); a missing subject rejects login
-with no fallback. LDAP uses `subject_attribute` and falls back to the directory
-entry DN when the attribute is absent. Settings, providers and bindings each carry a monotonic
+unique, immutable identifier from the identity source (for example `id` or
+`sub`), not email or a display name; changing it changes the downstream
+`sub`, and a missing subject rejects login with no fallback. OAuth2 token
+exchange uses HTTP Basic first and only retries with `client_secret_post` when
+the token endpoint explicitly answers HTTP 400/401 with `invalid_client`; the
+OAuth2 connection test is an authorization endpoint reachability check only.
+LDAP uses `subject_attribute` and falls back to the directory entry DN when the
+attribute is absent (moving or renaming an entry then changes the subject).
+Settings, providers and bindings each carry a monotonic
 configuration version. A login flow records the versions captured at authorize
 time and is claimed atomically for processing by a single callback; before
 issuing a code, the callback locks the settings/provider/binding/flow rows in a
@@ -7446,9 +7452,13 @@ per-instance start/stop reconciliation is needed. All instances must share the s
 `PINGWAF_SECRET_KEY` and the same platform signing material (flows and codes
 live in the database, so Callback/Token may land on different instances); when
 multiple instances share a host, give each a distinct `PINGWAF_AUTH_CENTER_ADDR`.
-The per-account LDAP failed-login lock is currently in-process only: it protects
-a single instance and resets on restart, not a cluster-level account lock; a
-shared store is a future design. There is no master-secret rotation endpoint yet; manually
+LDAP credential failures are intentionally not used to lock accounts in
+PingWAF: account lockout policies remain owned by the LDAP/AD directory itself,
+and PingWAF applies per-IP rate limiting to `/auth-center/login` plus a short
+failure delay. Login usernames and passwords are bounded (256/1024 bytes),
+LDAP filters are bounded to 1024 bytes after escaping, directory attributes and
+claims have size/count limits, and LDAP connect/bind/search/whole-login
+operations have explicit timeouts. There is no master-secret rotation endpoint yet; manually
 rotating the master secret changes every derived downstream client secret at
 once, so all consumers must be updated together.
 
@@ -7513,9 +7523,12 @@ references it. Success returns `{ "deleted": true }`.
 ### POST /auth-center/providers/{provider_id}/test
 
 Run the plugin connection test against the configured provider (for OIDC:
-discovery plus endpoint/network validation). Returns `{ "ok": true, "kind",
-"details" }` on success; validation/config errors are `400` and upstream
-failures `502 bad_gateway`. Secrets are never included in the response.
+discovery plus endpoint/network validation; for OAuth2: authorization endpoint
+reachability only, not a token/userinfo exchange; for LDAP: connection and
+optional service bind, with a warning when subject attributes may fall back to
+entry DN). Returns `{ "ok": true, "kind", "details" }` on success;
+validation/config errors are `400` and upstream failures `502 bad_gateway`.
+Secrets are never included in the response.
 
 ### GET /auth-center/bindings
 
@@ -7654,9 +7667,10 @@ The page is served with `Cache-Control: no-store`, `Pragma: no-cache`,
 
 Submit LDAP credentials for the pending flow (`flow`, `csrf_token`,
 `username`, `password`). Validates same-origin `Origin`, state cookie and CSRF
-token; binds/searches as configured and verifies the user password without
-logging it. Invalid credentials answer `401` with a generic error and leave the
-flow retryable; a successful login claims the flow atomically, revalidates
-configuration versions and the consumer callback configuration, issues a
-one-time authorization code and redirects back to the downstream `redirect_uri`
-with `code` and `state`, clearing the flow cookie.
+token; usernames over 256 bytes or passwords over 1024 bytes are rejected
+generically before any LDAP connection. Invalid credentials answer `401` with a
+generic error and leave the flow retryable; directory/network failures answer
+`502` without counting as password failures. A successful login claims the flow
+atomically, revalidates configuration versions and the consumer callback
+configuration, issues a one-time authorization code and redirects back to the
+downstream `redirect_uri` with `code` and `state`, clearing the flow cookie.

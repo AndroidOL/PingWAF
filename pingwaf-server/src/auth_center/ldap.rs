@@ -15,8 +15,9 @@ use ldap3::{
 use serde_json::{json, Map, Value};
 
 use super::{
-    AuthProviderPlugin, ExternalIdentity, LoginCallbackContext, LoginMode,
-    LoginStart, PluginFieldInfo, StartLoginContext,
+    AuthProviderPlugin, CredentialAuthError, ExternalIdentity,
+    LoginCallbackContext, LoginMode, LoginStart, PluginFieldInfo,
+    StartLoginContext,
 };
 use crate::net_policy;
 
@@ -26,6 +27,14 @@ const MAX_DN_LEN: usize = 512;
 const MAX_FILTER_LEN: usize = 512;
 const MAX_ATTR_LEN: usize = 256;
 const MAX_SECRET_LEN: usize = 1024;
+const MAX_USERNAME_BYTES: usize = 256;
+const MAX_PASSWORD_BYTES: usize = 1024;
+const MAX_FILTER_BYTES: usize = 1024;
+const MAX_ATTR_VALUE_BYTES: usize = 1024;
+const MAX_GROUP_VALUES: usize = 64;
+const MAX_CLAIMS_BYTES: usize = 16 * 1024;
+const LDAP_OP_TIMEOUT: Duration = Duration::from_secs(10);
+const LDAP_AUTH_FLOW_TIMEOUT: Duration = Duration::from_secs(30);
 const SECRET_FIELDS: [&str; 1] = ["bind_password"];
 
 pub struct LdapPlugin;
@@ -199,9 +208,13 @@ impl LdapPlugin {
             .map_err(|_| "LDAP connection failed".to_string())?;
         let settings = Self::ldap_settings(provider)
             .set_std_stream(StdStream::Tcp(std_stream));
-        let (conn, ldap) = LdapConnAsync::with_settings(settings, url_raw)
-            .await
-            .map_err(|_| "LDAP connection failed".to_string())?;
+        let (conn, ldap) = tokio::time::timeout(
+            LDAP_OP_TIMEOUT,
+            LdapConnAsync::with_settings(settings, url_raw),
+        )
+        .await
+        .map_err(|_| "LDAP connection timed out".to_string())?
+        .map_err(|_| "LDAP connection failed".to_string())?;
         ldap3::drive!(conn);
         Ok(ldap)
     }
@@ -210,17 +223,32 @@ impl LdapPlugin {
         ldap: &mut ldap3::Ldap,
         binding: &Value,
         secrets: &BTreeMap<String, String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CredentialAuthError> {
         let bind_dn = binding["bind_dn"].as_str().unwrap_or_default();
         let bind_password = secrets
             .get("bind_password")
             .map(String::as_str)
             .unwrap_or_default();
-        ldap.simple_bind(bind_dn, bind_password)
-            .await
-            .map_err(|_| "LDAP bind failed".to_string())?
-            .success()
-            .map_err(|_| "LDAP bind rejected".to_string())?;
+        let bind = tokio::time::timeout(
+            LDAP_OP_TIMEOUT,
+            ldap.simple_bind(bind_dn, bind_password),
+        )
+        .await
+        .map_err(|_| {
+            CredentialAuthError::Unavailable(
+                "LDAP service bind timed out".to_string(),
+            )
+        })?
+        .map_err(|_| {
+            CredentialAuthError::Unavailable(
+                "LDAP service bind failed".to_string(),
+            )
+        })?;
+        bind.success().map_err(|_| {
+            CredentialAuthError::Unavailable(
+                "LDAP service bind rejected".to_string(),
+            )
+        })?;
         Ok(())
     }
 }
@@ -391,16 +419,23 @@ impl AuthProviderPlugin for LdapPlugin {
                 let empty = BTreeMap::new();
                 let secrets = secrets.unwrap_or(&empty);
                 Self::validate_secrets(&binding, secrets)?;
-                Self::bind_service(&mut ldap, &binding, secrets).await?;
+                Self::bind_service(&mut ldap, &binding, secrets)
+                    .await
+                    .map_err(|err| err.to_string())?;
                 true
             },
             None => false,
         };
-        let _ = ldap.unbind().await;
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), ldap.unbind()).await;
         Ok(json!({
             "url": provider["url"],
             "reachable": true,
             "bound": bound,
+            "subject_attribute": provider["subject_attribute"],
+            "warnings": [
+                "Entries missing subject_attribute fall back to their entry DN; moving or renaming an entry changes the subject."
+            ],
         }))
     }
 
@@ -431,22 +466,31 @@ impl AuthProviderPlugin for LdapPlugin {
         secrets: &BTreeMap<String, String>,
         username: &str,
         password: &str,
-    ) -> Result<ExternalIdentity, String> {
+    ) -> Result<ExternalIdentity, CredentialAuthError> {
         let provider = Self::parse_provider_config(provider_config)?;
         let binding = Self::parse_binding_config(binding_config)?;
         Self::validate_secrets(&binding, secrets)?;
         let username = username.trim();
-        if username.is_empty() || password.is_empty() {
-            return Err("Invalid username or password".to_string());
+        if username.is_empty()
+            || password.is_empty()
+            || username.len() > MAX_USERNAME_BYTES
+            || password.len() > MAX_PASSWORD_BYTES
+        {
+            return Err(CredentialAuthError::InvalidCredentials);
         }
-        let mut ldap = Self::connect(&provider).await?;
-        let result = async {
+        let user_filter = provider["user_filter"]
+            .as_str()
+            .unwrap_or_default()
+            .replace("{username}", &escape_ldap_filter(username));
+        if user_filter.len() > MAX_FILTER_BYTES {
+            return Err(CredentialAuthError::InvalidCredentials);
+        }
+        let mut ldap = Self::connect(&provider)
+            .await
+            .map_err(CredentialAuthError::Unavailable)?;
+        let result = tokio::time::timeout(LDAP_AUTH_FLOW_TIMEOUT, async {
             Self::bind_service(&mut ldap, &binding, secrets).await?;
             let base_dn = provider["base_dn"].as_str().unwrap_or_default();
-            let user_filter = provider["user_filter"]
-                .as_str()
-                .unwrap_or_default()
-                .replace("{username}", &escape_ldap_filter(username));
             let subject_attr =
                 provider["subject_attribute"].as_str().unwrap_or("uid");
             let email_attr =
@@ -464,39 +508,93 @@ impl AuthProviderPlugin for LdapPlugin {
                 SearchOptions::new().sizelimit(2).timelimit(5),
             );
             let search = tokio::time::timeout(
-                Duration::from_secs(10),
+                LDAP_OP_TIMEOUT,
                 ldap.search(base_dn, Scope::Subtree, &user_filter, attrs),
             )
             .await
-            .map_err(|_| "LDAP search timed out".to_string())?
-            .map_err(|_| "LDAP search failed".to_string())?
+            .map_err(|_| {
+                CredentialAuthError::Unavailable(
+                    "LDAP search timed out".to_string(),
+                )
+            })?
+            .map_err(|_| {
+                CredentialAuthError::Unavailable(
+                    "LDAP search failed".to_string(),
+                )
+            })?
             .success()
-            .map_err(|_| "LDAP search rejected".to_string())?;
+            .map_err(|_| {
+                CredentialAuthError::Unavailable(
+                    "LDAP search rejected".to_string(),
+                )
+            })?;
             let (entries, _) = search;
             if entries.len() != 1 {
-                return Err("Invalid username or password".to_string());
+                return Err(CredentialAuthError::InvalidCredentials);
             }
             let entry =
                 SearchEntry::construct(entries.into_iter().next().unwrap());
-            ldap.simple_bind(&entry.dn, password)
-                .await
-                .map_err(|_| "LDAP authentication failed".to_string())?
-                .success()
-                .map_err(|_| "Invalid username or password".to_string())?;
+            let bind = tokio::time::timeout(
+                LDAP_OP_TIMEOUT,
+                ldap.simple_bind(&entry.dn, password),
+            )
+            .await
+            .map_err(|_| {
+                CredentialAuthError::Unavailable(
+                    "LDAP user bind timed out".to_string(),
+                )
+            })?
+            .map_err(|_| {
+                CredentialAuthError::Unavailable(
+                    "LDAP user bind failed".to_string(),
+                )
+            })?;
+            bind.success()
+                .map_err(|_| CredentialAuthError::InvalidCredentials)?;
             let subject = attr_values(&entry.attrs, subject_attr)
                 .into_iter()
                 .next()
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| entry.dn.clone());
+            if subject.len() > MAX_ATTR_VALUE_BYTES {
+                return Err(CredentialAuthError::Unavailable(
+                    "LDAP subject attribute exceeds limit".to_string(),
+                ));
+            }
             let email = attr_values(&entry.attrs, email_attr)
                 .into_iter()
                 .next()
                 .filter(|value| !value.is_empty());
+            if email
+                .as_ref()
+                .is_some_and(|value| value.len() > MAX_ATTR_VALUE_BYTES)
+            {
+                return Err(CredentialAuthError::Unavailable(
+                    "LDAP email attribute exceeds limit".to_string(),
+                ));
+            }
             let name = attr_values(&entry.attrs, name_attr)
                 .into_iter()
                 .next()
                 .filter(|value| !value.is_empty());
+            if name
+                .as_ref()
+                .is_some_and(|value| value.len() > MAX_ATTR_VALUE_BYTES)
+            {
+                return Err(CredentialAuthError::Unavailable(
+                    "LDAP name attribute exceeds limit".to_string(),
+                ));
+            }
             let groups = attr_values(&entry.attrs, group_attr);
+            if groups.len() > MAX_GROUP_VALUES
+                || groups
+                    .iter()
+                    .any(|value| value.len() > MAX_ATTR_VALUE_BYTES)
+            {
+                return Err(CredentialAuthError::Unavailable(
+                    "LDAP group attributes exceed limit".to_string(),
+                ));
+            }
             let mut claims = Map::new();
             claims.insert("sub".to_string(), Value::String(subject.clone()));
             if let Some(email) = email.as_ref() {
@@ -514,6 +612,14 @@ impl AuthProviderPlugin for LdapPlugin {
                     ),
                 );
             }
+            let serialized_len = serde_json::to_string(&claims)
+                .map(|encoded| encoded.len())
+                .unwrap_or(usize::MAX);
+            if serialized_len > MAX_CLAIMS_BYTES {
+                return Err(CredentialAuthError::Unavailable(
+                    "LDAP attribute response exceeds limit".to_string(),
+                ));
+            }
             Ok(ExternalIdentity {
                 subject,
                 issuer: Some(format!(
@@ -524,9 +630,15 @@ impl AuthProviderPlugin for LdapPlugin {
                 name,
                 claims,
             })
-        }
-        .await;
-        let _ = ldap.unbind().await;
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(CredentialAuthError::Unavailable(
+                "LDAP authentication timed out".to_string(),
+            ))
+        });
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), ldap.unbind()).await;
         result
     }
 }

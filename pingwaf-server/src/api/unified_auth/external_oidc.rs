@@ -47,6 +47,27 @@ fn is_loopback_http_url(raw: &str) -> bool {
         .is_some_and(|host| is_loopback_host(&host))
 }
 
+fn validate_portal_idp_endpoints(
+    discovery: &oidc::Discovery,
+) -> Result<(), String> {
+    for (name, raw) in [
+        ("authorization_endpoint", &discovery.authorization_endpoint),
+        ("token_endpoint", &discovery.token_endpoint),
+        ("jwks_uri", &discovery.jwks_uri),
+    ] {
+        let parsed = url::Url::parse(raw)
+            .map_err(|_| format!("OIDC {name} is not a valid URL"))?;
+        if parsed.scheme() == "http"
+            && !parsed.host_str().is_some_and(is_loopback_host)
+        {
+            return Err(format!(
+                "OIDC {name} must use HTTPS (HTTP is only allowed for loopback)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn external_provider_client_config(
     provider: &oidc_provider::Model,
 ) -> OidcClientConfig {
@@ -114,6 +135,10 @@ pub(super) async fn external_oidc_start(
             );
         },
     };
+    if let Err(message) = validate_portal_idp_endpoints(&discovery) {
+        tracing::warn!(%message, "unified auth external OIDC endpoints rejected");
+        return text_response(StatusCode::BAD_GATEWAY, &message);
+    }
     let mut url = match url::Url::parse(&discovery.authorization_endpoint) {
         Ok(url) => url,
         Err(_) => {
@@ -332,6 +357,10 @@ async fn external_oidc_callback_inner(
             )
         },
     };
+    if let Err(message) = validate_portal_idp_endpoints(&discovery) {
+        tracing::warn!(%message, "unified auth external OIDC endpoints rejected");
+        return text_response(StatusCode::BAD_GATEWAY, &message);
+    }
     let redirect_uri = format!("{}/login/oidc/callback", settings.issuer());
     let tokens = match oidc::exchange_code_config(
         &config,
@@ -434,6 +463,27 @@ async fn external_oidc_callback_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_idp_endpoints_allow_http_only_on_loopback() {
+        let mut discovery = oidc::Discovery {
+            issuer: "http://127.0.0.1:18082".to_string(),
+            authorization_endpoint: "http://127.0.0.1:18082/authorize".into(),
+            token_endpoint: "http://127.0.0.1:18082/token".into(),
+            jwks_uri: "http://127.0.0.1:18082/jwks".into(),
+            end_session_endpoint: None,
+        };
+        assert!(validate_portal_idp_endpoints(&discovery).is_ok());
+        for remote in [
+            "http://idp.example.com/token",
+            "http://10.0.0.5/token",
+        ] {
+            discovery.token_endpoint = remote.into();
+            assert!(validate_portal_idp_endpoints(&discovery).is_err());
+        }
+        discovery.token_endpoint = "https://idp.example.com/token".into();
+        assert!(validate_portal_idp_endpoints(&discovery).is_ok());
+    }
 
     #[test]
     fn external_provider_config_uses_explicit_private_network_opt_in() {

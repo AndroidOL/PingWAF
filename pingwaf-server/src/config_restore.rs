@@ -491,6 +491,17 @@ async fn merge_row<C: ConnectionTrait>(
 
     let mut merged = base.cloned().unwrap_or_else(|| json!({}));
     merge_shallow(&mut merged, &row);
+    if spec.name == "oidc_providers"
+        && row.get("allow_private_network").is_none()
+        && base
+            .and_then(|value| value.get("allow_private_network"))
+            .is_none()
+    {
+        // Snapshots predating migration 000133 omit this column; mirror the
+        // migration backfill so old providers keep their private-network
+        // reachability when restored to a new database.
+        merged["allow_private_network"] = json!(true);
+    }
     if spec.name == "instance_settings" {
         merge_unified_auth_secrets(base, &mut merged)?;
     }
@@ -1563,6 +1574,75 @@ mod tests {
             &json!({"cert_pem": "cert"})
         ));
         assert!(!required_secret("site_ssl", "key_pem", &json!({})));
+    }
+
+    #[tokio::test]
+    async fn old_oidc_provider_snapshot_backfills_private_network_opt_in() {
+        use sea_orm::DatabaseConnection;
+
+        let spec = spec_for("oidc_providers").expect("catalogued");
+        let columns = BTreeMap::from([
+            ("id".to_string(), ColumnInfo { nullable: false, default: None }),
+            ("name".to_string(), ColumnInfo { nullable: false, default: None }),
+            ("enabled".to_string(), ColumnInfo { nullable: false, default: None }),
+            (
+                "allow_private_network".to_string(),
+                ColumnInfo { nullable: false, default: None },
+            ),
+            ("issuer".to_string(), ColumnInfo { nullable: false, default: None }),
+            ("client_id".to_string(), ColumnInfo { nullable: false, default: None }),
+            (
+                "client_secret".to_string(),
+                ColumnInfo { nullable: false, default: None },
+            ),
+            ("scopes".to_string(), ColumnInfo { nullable: false, default: None }),
+            ("created_at".to_string(), ColumnInfo { nullable: false, default: None }),
+            ("updated_at".to_string(), ColumnInfo { nullable: false, default: None }),
+        ]);
+        let id = Uuid::new_v4();
+        let old_row = json!({
+            "id": id,
+            "name": "keycloak",
+            "enabled": true,
+            "issuer": "https://idp.example.com",
+            "client_id": "pingap",
+            "client_secret": "",
+            "scopes": ["openid"],
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        });
+        let merged = merge_row(
+            &DatabaseConnection::Disconnected,
+            spec,
+            2,
+            old_row.clone(),
+            &HashMap::new(),
+            &RestoreOptions::default(),
+            &columns,
+        )
+        .await
+        .unwrap();
+        assert_eq!(merged["allow_private_network"], json!(true));
+
+        // A live row that has already opted out keeps its false value when an
+        // old snapshot omitted the column.
+        let live = json!({
+            "id": id,
+            "allow_private_network": false
+        });
+        let live_map = HashMap::from([(id.to_string(), live)]);
+        let merged = merge_row(
+            &DatabaseConnection::Disconnected,
+            spec,
+            2,
+            old_row,
+            &live_map,
+            &RestoreOptions::default(),
+            &columns,
+        )
+        .await
+        .unwrap();
+        assert_eq!(merged["allow_private_network"], json!(false));
     }
 
     #[test]

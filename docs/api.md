@@ -4849,15 +4849,20 @@ discovery URL is built by appending `/.well-known/openid-configuration`);
 `client_id` is 1–255 characters; `client_secret` is optional, at most 1024
 characters; `scopes` (optional) are deduplicated with `openid` forced first,
 at most 32 entries of at most 128 characters without whitespace. `enabled`
-defaults to `true`. `allow_private_network` defaults to `false`; existing
-providers are backfilled with `true` by migration `000133` so upgrades keep
-their previously unconditional private-network access explicit. Private-network
-access is applied consistently to discovery, token exchange and JWKS; link-local
-and cloud metadata endpoints stay blocked even when it is enabled. `issuer`
-address literals require `allow_private_network` when private, and the shared
-OIDC client validates the configured issuer plus every discovery endpoint
-(authorization, token, JWKS) with the same policy before connecting, in addition
-to the connection-time DNS resolver validation and IP pinning.
+defaults to `true`. `allow_private_network` defaults to `false`; when migration
+`000133` first adds the column, existing non-managed providers are backfilled
+with `true` so upgrades keep their previously unconditional private-network
+access explicit, while the built-in managed provider stays `false` and re-running
+the migration never overwrites a later opt-out. Old configuration snapshots
+that omit the column restore with `true` for new rows (or keep the live row's
+value). Private-network access is applied consistently to discovery, token
+exchange and JWKS; link-local and cloud metadata endpoints stay blocked even
+when it is enabled. `issuer` address literals require `allow_private_network`
+when private, and the shared OIDC client validates the configured issuer plus
+every discovery endpoint (authorization, token, JWKS) with the same policy
+before connecting, in addition to the connection-time DNS resolver validation
+and IP pinning. For the legacy portal external OIDC path, HTTP endpoints remain
+loopback-only even when the issuer is loopback HTTP (`allow_insecure_http`).
 
 **Request:**
 ```json

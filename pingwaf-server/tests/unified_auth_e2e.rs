@@ -827,6 +827,42 @@ async fn unified_auth_end_to_end_and_negative_security_cases() {
     let provider_id: Uuid =
         serde_json::from_value(provider_resp.json()["id"].clone()).unwrap();
 
+    // Private-network access must be an explicit opt-in for legacy providers.
+    let rejected_private = admin_call(
+        &api,
+        &admin_token,
+        Method::POST,
+        "/oidc/providers",
+        Some(json!({
+            "name": format!("E2E Rejected Private {short}"),
+            "issuer": stub1.clone(),
+            "client_id": "ext-client",
+            "client_secret": "ext-secret",
+            "scopes": ["openid"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::BAD_REQUEST,
+        rejected_private.status,
+        "private issuer without opt-in must be rejected: {}",
+        rejected_private.text()
+    );
+    let rejected_toggle = admin_call(
+        &api,
+        &admin_token,
+        Method::PUT,
+        &format!("/oidc/providers/{provider_id}"),
+        Some(json!({"allow_private_network": false})),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::BAD_REQUEST,
+        rejected_toggle.status,
+        "disabling private access on a private issuer must be rejected: {}",
+        rejected_toggle.text()
+    );
+
     let settings_resp = admin_call(
         &api,
         &admin_token,

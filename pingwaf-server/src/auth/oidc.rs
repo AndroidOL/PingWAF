@@ -104,14 +104,55 @@ async fn bounded_body(
     Ok(body)
 }
 
-fn endpoint_ok(raw: &str, allow_insecure: bool) -> Result<Url, OidcError> {
-    let url = Url::parse(raw).map_err(|_| {
-        OidcError("provider returned an invalid endpoint URL".into())
-    })?;
+fn endpoint_ok(
+    raw: &str,
+    allow_insecure: bool,
+    allow_private: bool,
+    label: &str,
+) -> Result<Url, OidcError> {
+    let url = Url::parse(raw)
+        .map_err(|_| OidcError(format!("OIDC {label} is not a valid URL")))?;
     if url.scheme() != "https" && !(allow_insecure && url.scheme() == "http") {
-        return Err(OidcError("provider endpoints must use https".into()));
+        return Err(OidcError(format!(
+            "OIDC {label} must use HTTPS (HTTP is only allowed when explicitly enabled)"
+        )));
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(OidcError(format!(
+            "OIDC {label} must not include credentials"
+        )));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| OidcError(format!("OIDC {label} has no host")))?;
+    crate::net_policy::validate_host_literal(host, allow_private, label)
+        .map_err(|message| OidcError(format!("OIDC {message}")))?;
     Ok(url)
+}
+
+pub(crate) fn validate_discovery_endpoints(
+    config: &OidcClientConfig,
+    discovery: &Discovery,
+) -> Result<(), OidcError> {
+    endpoint_ok(
+        &discovery.authorization_endpoint,
+        config.allow_insecure_http,
+        config.allow_private_network,
+        "authorization_endpoint",
+    )?;
+    endpoint_ok(
+        &discovery.token_endpoint,
+        config.allow_insecure_http,
+        config.allow_private_network,
+        "token_endpoint",
+    )?;
+    endpoint_ok(
+        &discovery.jwks_uri,
+        config.allow_insecure_http,
+        config.allow_private_network,
+        "jwks_uri",
+    )?;
+    Ok(())
 }
 
 /// Fetches and validates the provider discovery document.
@@ -125,6 +166,12 @@ pub async fn discover_config(
     config: &OidcClientConfig,
 ) -> Result<Discovery, OidcError> {
     let issuer = config.issuer.trim_end_matches('/');
+    endpoint_ok(
+        issuer,
+        config.allow_insecure_http,
+        config.allow_private_network,
+        "issuer",
+    )?;
     let url = format!("{issuer}/.well-known/openid-configuration");
     let response = client(config.allow_private_network)?
         .get(&url)
@@ -149,12 +196,7 @@ pub async fn discover_config(
             "discovery issuer does not match the configured issuer".into(),
         ));
     }
-    let _ = endpoint_ok(
-        &discovery.authorization_endpoint,
-        config.allow_insecure_http,
-    )?;
-    let _ = endpoint_ok(&discovery.token_endpoint, config.allow_insecure_http)?;
-    let _ = endpoint_ok(&discovery.jwks_uri, config.allow_insecure_http)?;
+    validate_discovery_endpoints(config, &discovery)?;
     Ok(discovery)
 }
 /// Exchanges an authorization code for tokens.
@@ -189,18 +231,21 @@ pub async fn exchange_code_config(
         ("code_verifier", code_verifier),
         ("client_id", config.client_id.as_str()),
     ];
+    let token_url = endpoint_ok(
+        &discovery.token_endpoint,
+        config.allow_insecure_http,
+        config.allow_private_network,
+        "token_endpoint",
+    )?;
     let http = client(config.allow_private_network)?;
     let response = if config.client_secret.is_empty() {
-        http.post(&discovery.token_endpoint)
-            .form(&form)
-            .send()
-            .await?
+        http.post(token_url.as_str()).form(&form).send().await?
     } else {
         // RFC 6749 §2.3.1: HTTP Basic is the standard confidential-client
         // authentication. Some providers only accept the form field, so a
         // failed Basic attempt is retried once with client_secret in the body.
         let basic = http
-            .post(&discovery.token_endpoint)
+            .post(token_url.as_str())
             .basic_auth(&config.client_id, Some(&config.client_secret))
             .form(&form)
             .send()
@@ -210,10 +255,7 @@ pub async fn exchange_code_config(
         } else {
             let mut form = form.clone();
             form.push(("client_secret", config.client_secret.as_str()));
-            http.post(&discovery.token_endpoint)
-                .form(&form)
-                .send()
-                .await?
+            http.post(token_url.as_str()).form(&form).send().await?
         }
     };
     if !response.status().is_success() {
@@ -234,15 +276,27 @@ pub async fn jwks(
     provider: &console_oidc_provider::Model,
     discovery: &Discovery,
 ) -> Result<JwkSet, OidcError> {
-    fetch_jwks(discovery, provider.allow_private_network).await
+    fetch_jwks(
+        discovery,
+        provider.allow_private_network,
+        provider.allow_insecure_http,
+    )
+    .await
 }
 
 pub async fn fetch_jwks(
     discovery: &Discovery,
     allow_private_network: bool,
+    allow_insecure_http: bool,
 ) -> Result<JwkSet, OidcError> {
+    let jwks_url = endpoint_ok(
+        &discovery.jwks_uri,
+        allow_insecure_http,
+        allow_private_network,
+        "jwks_uri",
+    )?;
     let response = client(allow_private_network)?
-        .get(&discovery.jwks_uri)
+        .get(jwks_url.as_str())
         .send()
         .await?;
     if !response.status().is_success() {
@@ -377,9 +431,118 @@ mod tests {
 
     #[test]
     fn endpoints_require_https_unless_insecure_is_allowed() {
-        assert!(endpoint_ok("https://idp.example.com/token", false).is_ok());
-        assert!(endpoint_ok("http://idp.example.com/token", false).is_err());
-        assert!(endpoint_ok("http://idp.example.com/token", true).is_ok());
+        assert!(endpoint_ok(
+            "https://idp.example.com/token",
+            false,
+            false,
+            "token_endpoint"
+        )
+        .is_ok());
+        assert!(endpoint_ok(
+            "http://idp.example.com/token",
+            false,
+            false,
+            "token_endpoint"
+        )
+        .is_err());
+        assert!(endpoint_ok(
+            "http://idp.example.com/token",
+            true,
+            false,
+            "token_endpoint"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn private_target_literals_require_private_network_opt_in() {
+        for private in [
+            "https://127.0.0.1/token",
+            "https://10.0.0.5/token",
+            "https://192.168.1.1/token",
+            "https://[fd00::1]/token",
+        ] {
+            assert!(
+                endpoint_ok(private, false, false, "token_endpoint").is_err(),
+                "expected rejection: {private}"
+            );
+        }
+        assert!(endpoint_ok(
+            "https://127.0.0.1/token",
+            false,
+            true,
+            "token_endpoint"
+        )
+        .is_ok());
+        assert!(endpoint_ok(
+            "https://10.0.0.5/token",
+            false,
+            true,
+            "token_endpoint"
+        )
+        .is_ok());
+        assert!(endpoint_ok(
+            "https://192.168.1.1/token",
+            false,
+            true,
+            "token_endpoint"
+        )
+        .is_ok());
+        assert!(endpoint_ok(
+            "https://100.100.100.200/token",
+            false,
+            true,
+            "token_endpoint"
+        )
+        .is_err());
+        assert!(endpoint_ok(
+            "https://[fd20:ce::254]/token",
+            false,
+            true,
+            "token_endpoint"
+        )
+        .is_err());
+        assert!(endpoint_ok(
+            "https://user:pass@127.0.0.1/token",
+            false,
+            true,
+            "token_endpoint"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn discovery_endpoints_reject_private_literals_unless_opted_in() {
+        let mut config = OidcClientConfig {
+            issuer: "https://idp.example.com".to_string(),
+            client_id: "client".to_string(),
+            client_secret: String::new(),
+            allow_insecure_http: false,
+            allow_private_network: false,
+        };
+        let discovery = Discovery {
+            issuer: "https://idp.example.com".to_string(),
+            authorization_endpoint: "https://idp.example.com/authorize".into(),
+            token_endpoint: "https://127.0.0.1:8443/token".into(),
+            jwks_uri: "https://10.0.0.5/jwks".into(),
+            end_session_endpoint: None,
+        };
+        assert!(validate_discovery_endpoints(&config, &discovery).is_err());
+        config.allow_private_network = true;
+        assert!(validate_discovery_endpoints(&config, &discovery).is_ok());
+    }
+
+    #[tokio::test]
+    async fn discover_rejects_private_issuer_literal_before_network() {
+        let config = OidcClientConfig {
+            issuer: "https://127.0.0.1:8443".to_string(),
+            client_id: "client".to_string(),
+            client_secret: String::new(),
+            allow_insecure_http: false,
+            allow_private_network: false,
+        };
+        let err = discover_config(&config).await.unwrap_err();
+        assert!(err.0.contains("private network"));
     }
 
     #[test]

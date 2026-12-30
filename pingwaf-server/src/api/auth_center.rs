@@ -1030,9 +1030,27 @@ async fn create_binding(
     let now = Utc::now();
     let binding_id = Uuid::new_v4();
     let txn = state.db.begin().await?;
+    let locked_provider = auth_provider::Entity::find_by_id(provider.id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("provider not found".to_string()))?;
+    if enabled && !locked_provider.enabled {
+        return Err(ApiError::BadRequest(
+            "cannot enable a binding for a disabled provider".to_string(),
+        ));
+    }
+    if plugin
+        .validate_provider_config(&locked_provider.config)
+        .is_err()
+    {
+        return Err(ApiError::BadRequest(
+            "provider configuration is invalid; update it first".to_string(),
+        ));
+    }
     let row = auth_provider_binding::ActiveModel {
         id: Set(binding_id),
-        provider_id: Set(provider.id),
+        provider_id: Set(locked_provider.id),
         consumer_kind: Set(kind.clone()),
         consumer_id: Set(payload.consumer_id),
         enabled: Set(enabled),
@@ -1047,12 +1065,17 @@ async fn create_binding(
     txn.commit().await?;
     tracing::info!(
         binding_id = %binding_id,
-        provider_id = %provider.id,
+        provider_id = %locked_provider.id,
         consumer_kind = %kind,
         by = %admin.email,
         "unified authentication platform binding created"
     );
-    Ok(Json(binding_view(row, &provider, plugin, &merged_secrets)))
+    Ok(Json(binding_view(
+        row,
+        &locked_provider,
+        plugin,
+        &merged_secrets,
+    )))
 }
 
 async fn show_binding(
@@ -1097,6 +1120,16 @@ async fn update_binding(
     let now = Utc::now();
     let next_config_version = row.config_version.saturating_add(1);
     let txn = state.db.begin().await?;
+    let locked_provider = auth_provider::Entity::find_by_id(provider.id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("provider not found".to_string()))?;
+    if enabled && !locked_provider.enabled {
+        return Err(ApiError::BadRequest(
+            "cannot enable a binding for a disabled provider".to_string(),
+        ));
+    }
     let mut active: auth_provider_binding::ActiveModel = row.into();
     active.enabled = Set(enabled);
     active.config = Set(config);
@@ -1110,14 +1143,14 @@ async fn update_binding(
     txn.commit().await?;
     tracing::info!(
         binding_id = %id,
-        provider_id = %provider.id,
+        provider_id = %locked_provider.id,
         enabled,
         by = %admin.email,
         "unified authentication platform binding updated"
     );
     Ok(Json(binding_view(
         updated,
-        &provider,
+        &locked_provider,
         plugin,
         &merged_secrets,
     )))

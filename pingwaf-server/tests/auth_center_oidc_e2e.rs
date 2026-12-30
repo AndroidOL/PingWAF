@@ -847,6 +847,105 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
         );
     }
 
+    // Successful site callback revalidates the current consumer redirect
+    // configuration inside the code-issuance transaction.
+    let (status, headers, _) = request(
+        &app,
+        Method::GET,
+        &site_authorize("https://app.example.com/oauth2/callback"),
+        vec![],
+        None,
+    )
+    .await;
+    assert!(status.is_redirection());
+    let site_cookie = parse_cookie_header(&headers);
+    let site_upstream = url::Url::parse(
+        headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap(),
+    )
+    .unwrap();
+    let site_pairs: HashMap<String, String> =
+        site_upstream.query_pairs().into_owned().collect();
+    let site_upstream_state = site_pairs.get("state").cloned().unwrap();
+    let site_upstream_nonce = site_pairs.get("nonce").cloned().unwrap();
+    nonce_by_code
+        .lock()
+        .unwrap()
+        .insert("upstream-site-success".to_string(), site_upstream_nonce);
+    let (status, headers, body) = request(
+        &app,
+        Method::GET,
+        &format!(
+            "/auth-center/oauth2/callback?code=upstream-site-success&state={site_upstream_state}"
+        ),
+        vec![("cookie", site_cookie)],
+        None,
+    )
+    .await;
+    assert!(
+        status.is_redirection(),
+        "site callback failed: {status} {}",
+        String::from_utf8_lossy(&body)
+    );
+    let site_down = url::Url::parse(
+        headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(site_down.host_str(), Some("app.example.com"));
+    assert_eq!(site_down.path(), "/oauth2/callback");
+    assert!(site_down
+        .query_pairs()
+        .any(|(key, value)| key == "code" && !value.is_empty()));
+
+    // Changing the consumer's callback configuration after authorize must
+    // invalidate the in-flight flow before any authorization code is issued.
+    let (status, headers, _) = request(
+        &app,
+        Method::GET,
+        &site_authorize("https://app.example.com/oauth2/callback"),
+        vec![],
+        None,
+    )
+    .await;
+    assert!(status.is_redirection());
+    let changed_cookie = parse_cookie_header(&headers);
+    let changed_upstream = url::Url::parse(
+        headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap(),
+    )
+    .unwrap();
+    let changed_pairs: HashMap<String, String> =
+        changed_upstream.query_pairs().into_owned().collect();
+    let changed_upstream_state = changed_pairs.get("state").cloned().unwrap();
+    let site_oidc_row = site_oidc::Entity::find()
+        .filter(site_oidc::Column::SiteId.eq(site_row.id))
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut site_oidc_active: site_oidc::ActiveModel = site_oidc_row.into();
+    site_oidc_active.redirect_path = Set("/oauth2/changed".to_string());
+    site_oidc_active.update(&db).await.unwrap();
+    let (status, _, body) = request(
+        &app,
+        Method::GET,
+        &format!(
+            "/auth-center/oauth2/callback?code=upstream-changed&state={changed_upstream_state}"
+        ),
+        vec![("cookie", changed_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&body).contains("no longer valid"));
+
     // Deleting a site cascades its binding, stored secrets and short-lived
     // runtime rows so stale codes cannot be redeemed after the consumer is gone.
     auth_center_flow::ActiveModel {

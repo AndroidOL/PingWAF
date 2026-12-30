@@ -349,7 +349,7 @@ impl AuthProviderPlugin for OidcPlugin {
             .get("id_token")
             .and_then(Value::as_str)
             .ok_or_else(|| "OIDC provider returned no id_token".to_string())?;
-        let jwks = oidc::fetch_jwks(&discovery, allow_private)
+        let jwks = oidc::fetch_jwks(&discovery, allow_private, allow_insecure)
             .await
             .map_err(|err| format!("OIDC JWKS fetch failed: {err}"))?;
         let claims =

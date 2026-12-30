@@ -53,6 +53,7 @@ fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
                 return is_cloud_metadata_ip(IpAddr::V4(v4));
             }
             v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                || v6 == Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254)
         },
     }
 }
@@ -112,14 +113,23 @@ pub async fn resolve_host(
             .map_err(|_| "DNS resolution failed".to_string())?
             .collect()
     };
+    validate_resolved_addrs(host, &addrs, allow_private)?;
+    Ok(addrs)
+}
+
+fn validate_resolved_addrs(
+    host: &str,
+    addrs: &[SocketAddr],
+    allow_private: bool,
+) -> Result<(), String> {
     if addrs.is_empty() {
         return Err("DNS resolution returned no addresses".to_string());
     }
-    for addr in &addrs {
+    for addr in addrs {
         validate_ip(addr.ip(), allow_private)
             .map_err(|message| format!("{host}: {message}"))?;
     }
-    Ok(addrs)
+    Ok(())
 }
 
 struct ResolverError(String);
@@ -194,10 +204,32 @@ mod tests {
         assert!(validate_ip("100.100.100.200".parse().unwrap(), true).is_err());
         assert!(validate_ip("192.0.0.192".parse().unwrap(), true).is_err());
         assert!(validate_ip("fd00:ec2::254".parse().unwrap(), true).is_err());
+        assert!(validate_ip("fd20:ce::254".parse().unwrap(), true).is_err());
+        assert!(validate_ip("fd20:ce::254".parse().unwrap(), false).is_err());
         assert!(validate_ip("::ffff:100.100.100.200".parse().unwrap(), true)
             .is_err());
         assert!(validate_ip("fd00::1".parse().unwrap(), true).is_ok());
+        assert!(validate_ip("fd20:ce::1".parse().unwrap(), true).is_ok());
+        assert!(
+            validate_ip("2001:4860:4860::8888".parse().unwrap(), false).is_ok()
+        );
+        assert!(validate_ip("::ffff:10.0.0.5".parse().unwrap(), true).is_ok());
+        assert!(validate_ip("::ffff:10.0.0.5".parse().unwrap(), false).is_err());
         assert!(validate_ip("93.184.216.34".parse().unwrap(), false).is_ok());
+    }
+
+    #[test]
+    fn public_hostname_resolving_to_private_is_rejected() {
+        let addrs = [
+            "10.0.0.5:443".parse::<SocketAddr>().unwrap(),
+            "192.168.1.1:443".parse::<SocketAddr>().unwrap(),
+        ];
+        assert!(validate_resolved_addrs("idp.example.com", &addrs, false)
+            .unwrap_err()
+            .contains("private network"));
+        assert!(
+            validate_resolved_addrs("idp.example.com", &addrs, true).is_ok()
+        );
     }
 
     #[tokio::test]

@@ -472,8 +472,9 @@ fn validate_site_redirect_uri(
     Ok(())
 }
 
-async fn validate_consumer_redirect(
+async fn validate_consumer_redirect<C: ConnectionTrait>(
     state: &AppState,
+    db: &C,
     binding: &auth_provider_binding::Model,
     redirect_uri: &str,
 ) -> Result<(), Response> {
@@ -514,7 +515,8 @@ async fn validate_consumer_redirect(
             };
             let row = site_oidc::Entity::find()
                 .filter(site_oidc::Column::SiteId.eq(site_id))
-                .one(&state.db)
+                .lock_shared()
+                .one(db)
                 .await
                 .map_err(|err| {
                     tracing::error!(error = %err, "unified authentication platform site oidc lookup failed");
@@ -530,7 +532,8 @@ async fn validate_consumer_redirect(
                 ));
             };
             let site_row = site::Entity::find_by_id(site_id)
-                .one(&state.db)
+                .lock_shared()
+                .one(db)
                 .await
                 .map_err(|err| {
                     tracing::error!(error = %err, "unified authentication platform site lookup failed");
@@ -548,7 +551,8 @@ async fn validate_consumer_redirect(
             let https_enabled = if oidc.redirect_url.is_empty() {
                 let ssl = site_ssl::Entity::find()
                     .filter(site_ssl::Column::SiteId.eq(site_id))
-                    .one(&state.db)
+                    .lock_shared()
+                    .one(db)
                     .await
                     .map_err(|err| {
                         tracing::error!(error = %err, "unified authentication platform site ssl lookup failed");
@@ -593,7 +597,8 @@ async fn validate_consumer_redirect(
         },
         "portal" => {
             let row = instance_setting::Entity::find_by_id("unified_auth")
-                .one(&state.db)
+                .lock_shared()
+                .one(db)
                 .await
                 .map_err(|err| {
                     tracing::error!(error = %err, "unified authentication platform portal settings lookup failed");
@@ -789,9 +794,13 @@ async fn authorize(
         Ok(client) => client,
         Err(response) => return response,
     };
-    if let Err(response) =
-        validate_consumer_redirect(&state, &client.binding, &query.redirect_uri)
-            .await
+    if let Err(response) = validate_consumer_redirect(
+        &state,
+        &state.db,
+        &client.binding,
+        &query.redirect_uri,
+    )
+    .await
     {
         return response;
     }
@@ -1045,6 +1054,22 @@ async fn callback_inner(
             "Login state is no longer valid",
         );
     }
+    if let Err(response) = validate_consumer_redirect(
+        state,
+        &state.db,
+        &binding,
+        &row.redirect_uri,
+    )
+    .await
+    {
+        if response.status() == StatusCode::INTERNAL_SERVER_ERROR {
+            return response;
+        }
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "Consumer redirect_uri is no longer valid",
+        );
+    }
     let Some(plugin) = plugin_for(&provider.kind) else {
         return text_response(
             StatusCode::BAD_GATEWAY,
@@ -1225,6 +1250,22 @@ async fn finish_login_flow(
         || current_flow.binding_version != current_binding.config_version
     {
         return login_state_invalid();
+    }
+    if let Err(response) = validate_consumer_redirect(
+        state,
+        &txn,
+        &current_binding,
+        &current_flow.redirect_uri,
+    )
+    .await
+    {
+        if response.status() == StatusCode::INTERNAL_SERVER_ERROR {
+            return response;
+        }
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "Consumer redirect_uri is no longer valid",
+        );
     }
     if let Err(err) =
         auth_center_flow::Entity::delete_by_id(current_flow.state_hash.clone())

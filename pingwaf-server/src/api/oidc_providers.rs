@@ -186,7 +186,8 @@ async fn create(
             "'{name}' is reserved for the unified auth provider"
         )));
     }
-    let issuer = validate_issuer(&payload.issuer)?;
+    let allow_private_network = payload.allow_private_network.unwrap_or(false);
+    let issuer = validate_issuer(&payload.issuer, allow_private_network)?;
     let client_id = validate_client_id(&payload.client_id)?;
     let scopes = normalize_scopes(payload.scopes.unwrap_or_default())?;
     let client_secret = payload.client_secret.unwrap_or_default();
@@ -215,9 +216,7 @@ async fn create(
         id: Set(Uuid::new_v4()),
         name: Set(name),
         enabled: Set(payload.enabled.unwrap_or(true)),
-        allow_private_network: Set(payload
-            .allow_private_network
-            .unwrap_or(false)),
+        allow_private_network: Set(allow_private_network),
         issuer: Set(issuer),
         client_id: Set(client_id),
         client_secret: Set(client_secret),
@@ -280,10 +279,13 @@ async fn update(
         name = candidate;
     }
 
-    let mut issuer = row.issuer.clone();
-    if let Some(submitted) = payload.issuer {
-        issuer = validate_issuer(&submitted)?;
-    }
+    let allow_private_network = payload
+        .allow_private_network
+        .unwrap_or(row.allow_private_network);
+    let issuer = match payload.issuer {
+        Some(submitted) => validate_issuer(&submitted, allow_private_network)?,
+        None => validate_issuer(&row.issuer, allow_private_network)?,
+    };
     let mut client_id = row.client_id.clone();
     if let Some(submitted) = payload.client_id {
         client_id = validate_client_id(&submitted)?;
@@ -332,9 +334,6 @@ async fn update(
     let issuer_changed =
         issuer.trim_end_matches('/') != row.issuer.trim_end_matches('/');
 
-    let allow_private_network = payload
-        .allow_private_network
-        .unwrap_or(row.allow_private_network);
     let mut active: oidc_provider::ActiveModel = row.into();
     active.name = Set(name);
     if let Some(enabled) = payload.enabled {
@@ -485,7 +484,10 @@ fn validate_name(name: &str) -> Result<String, ApiError> {
 /// The slash is stripped rather than rejected: the discovery URL is built by
 /// appending `/.well-known/openid-configuration`, and the plugin strips it
 /// too, so accepting both spellings here keeps one form in the database.
-fn validate_issuer(issuer: &str) -> Result<String, ApiError> {
+fn validate_issuer(
+    issuer: &str,
+    allow_private_network: bool,
+) -> Result<String, ApiError> {
     let issuer = issuer.trim();
     if issuer.is_empty() || issuer.len() > MAX_ISSUER_LEN {
         return Err(ApiError::BadRequest(format!(
@@ -502,6 +504,15 @@ fn validate_issuer(issuer: &str) -> Result<String, ApiError> {
             "issuer must be an absolute http(s) URL".to_string(),
         ));
     }
+    let host = parsed.host_str().ok_or_else(|| {
+        ApiError::BadRequest("issuer must include a host".to_string())
+    })?;
+    crate::net_policy::validate_host_literal(
+        host,
+        allow_private_network,
+        "issuer",
+    )
+    .map_err(ApiError::BadRequest)?;
     Ok(issuer.trim_end_matches('/').to_string())
 }
 
@@ -564,15 +575,33 @@ mod tests {
     fn issuers_must_be_absolute_http_urls_without_a_trailing_slash() {
         assert_eq!(
             "https://idp.test/realms/main",
-            validate_issuer("https://idp.test/realms/main/").unwrap()
+            validate_issuer("https://idp.test/realms/main/", false).unwrap()
         );
         assert_eq!(
             "https://idp.test",
-            validate_issuer("https://idp.test").unwrap()
+            validate_issuer("https://idp.test", false).unwrap()
         );
-        assert!(validate_issuer("idp.test").is_err());
-        assert!(validate_issuer("ftp://idp.test").is_err());
-        assert!(validate_issuer("").is_err());
+        assert!(validate_issuer("idp.test", false).is_err());
+        assert!(validate_issuer("ftp://idp.test", false).is_err());
+        assert!(validate_issuer("", false).is_err());
+    }
+
+    #[test]
+    fn issuer_private_literals_require_private_network_opt_in() {
+        for private in [
+            "https://127.0.0.1",
+            "https://10.0.0.5",
+            "https://192.168.1.1",
+        ] {
+            assert!(
+                validate_issuer(private, false).is_err(),
+                "expected private issuer rejection: {private}"
+            );
+            assert!(validate_issuer(private, true).is_ok());
+        }
+        assert!(validate_issuer("https://169.254.169.254", true).is_err());
+        assert!(validate_issuer("https://[fd20:ce::254]", true).is_err());
+        assert!(validate_issuer("https://100.100.100.200", true).is_err());
     }
 
     #[test]

@@ -4844,10 +4844,14 @@ discovery URL is built by appending `/.well-known/openid-configuration`);
 characters; `scopes` (optional) are deduplicated with `openid` forced first,
 at most 32 entries of at most 128 characters without whitespace. `enabled`
 defaults to `true`. `allow_private_network` defaults to `false`; existing
-providers are backfilled with `true` by migration `000133` so upgrades keep
+providers are backfilled with `true` by migration `000132` so upgrades keep
 their previously unconditional private-network access explicit. Private-network
 access is applied consistently to discovery, token exchange and JWKS; link-local
-and cloud metadata endpoints stay blocked even when it is enabled.
+and cloud metadata endpoints stay blocked even when it is enabled. `issuer`
+address literals require `allow_private_network` when private, and the shared
+OIDC client validates the configured issuer plus every discovery endpoint
+(authorization, token, JWKS) with the same policy before connecting, in addition
+to the connection-time DNS resolver validation and IP pinning.
 
 **Request:**
 ```json
@@ -7325,8 +7329,8 @@ restored, so keep the key backed up and stable. Provider plugins include `oidc`
 resolved address at connection time and pin the connection to it, so DNS
 rebinding cannot bypass the network policy. Even when `allow_private_network` is
 enabled, cloud metadata endpoints (including `169.254.169.254`,
-`100.100.100.200`, `192.0.0.192`, `fd00:ec2::254` and their IPv4-mapped forms)
-are always rejected.
+`100.100.100.200`, `192.0.0.192`, `fd00:ec2::254`, `fd20:ce::254` and their
+IPv4-mapped forms) are always rejected.
 
 The authentication-center tables (`auth_center_settings`, `auth_providers`,
 `auth_provider_bindings`, `auth_binding_secrets`, `auth_center_flows`,
@@ -7358,9 +7362,12 @@ remains a different `sub`. Settings, providers and bindings each carry a monoton
 configuration version. A login flow records the versions captured at authorize
 time and is claimed atomically for processing by a single callback; before
 issuing a code, the callback locks the settings/provider/binding/flow rows in a
-transaction and revalidates the versions. The token endpoint also locks the
-settings/provider/binding and code rows, rejects codes whose recorded versions
-no longer match, and consumes the code in the same transaction. Changing the
+transaction, revalidates the versions and rechecks the current consumer
+callback configuration (site domain/`site_oidc` redirect settings, console
+origin or portal public URL) while holding shared row locks before issuing the
+code. The token endpoint also locks the settings/provider/binding and code rows,
+rejects codes whose recorded versions no longer match, and consumes the code in
+the same transaction. Changing the
 platform `public_url` or enabled state invalidates all unfinished login flows
 and issued authorization codes in the same transaction; changing a provider,
 binding or binding secret increments its version and invalidates the affected

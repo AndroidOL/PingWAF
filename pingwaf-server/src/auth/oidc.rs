@@ -7,7 +7,9 @@
 
 use std::time::Duration;
 
-use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::jwk::{
+    Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse,
+};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::Value;
@@ -28,12 +30,27 @@ pub struct Discovery {
 
 /// The provider settings needed by the OIDC client, independent of which
 /// table the provider was loaded from (console or site authentication).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OidcClientConfig {
     pub issuer: String,
     pub client_id: String,
     pub client_secret: String,
     pub allow_insecure_http: bool,
+    /// Allows DNS answers in private/loopback ranges while still rejecting
+    /// link-local/metadata and special addresses at connection time.
+    pub allow_private_network: bool,
+}
+
+impl std::fmt::Debug for OidcClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcClientConfig")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("allow_private_network", &self.allow_private_network)
+            .finish()
+    }
 }
 
 impl From<&console_oidc_provider::Model> for OidcClientConfig {
@@ -43,6 +60,7 @@ impl From<&console_oidc_provider::Model> for OidcClientConfig {
             client_id: provider.client_id.clone(),
             client_secret: provider.client_secret.clone(),
             allow_insecure_http: provider.allow_insecure_http,
+            allow_private_network: provider.allow_private_network,
         }
     }
 }
@@ -70,22 +88,73 @@ impl From<jsonwebtoken::errors::Error> for OidcError {
     }
 }
 
-fn client() -> Result<reqwest::Client, OidcError> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(OidcError::from)
+fn client(allow_private: bool) -> Result<reqwest::Client, OidcError> {
+    crate::net_policy::build_http_client(allow_private, Duration::from_secs(10))
+        .map_err(OidcError)
 }
 
-fn endpoint_ok(raw: &str, allow_insecure: bool) -> Result<Url, OidcError> {
-    let url = Url::parse(raw).map_err(|_| {
-        OidcError("provider returned an invalid endpoint URL".into())
-    })?;
-    if url.scheme() != "https" && !(allow_insecure && url.scheme() == "http") {
-        return Err(OidcError("provider endpoints must use https".into()));
+async fn bounded_body(
+    mut response: reqwest::Response,
+) -> Result<Vec<u8>, OidcError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > 1_048_576 {
+            return Err(OidcError("response is too large".into()));
+        }
+        body.extend_from_slice(&chunk);
     }
+    Ok(body)
+}
+
+fn endpoint_ok(
+    raw: &str,
+    allow_insecure: bool,
+    allow_private: bool,
+    label: &str,
+) -> Result<Url, OidcError> {
+    let url = Url::parse(raw)
+        .map_err(|_| OidcError(format!("OIDC {label} is not a valid URL")))?;
+    if url.scheme() != "https" && !(allow_insecure && url.scheme() == "http") {
+        return Err(OidcError(format!(
+            "OIDC {label} must use HTTPS (HTTP is only allowed when explicitly enabled)"
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(OidcError(format!(
+            "OIDC {label} must not include credentials"
+        )));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| OidcError(format!("OIDC {label} has no host")))?;
+    crate::net_policy::validate_host_literal(host, allow_private, label)
+        .map_err(|message| OidcError(format!("OIDC {message}")))?;
     Ok(url)
+}
+
+pub(crate) fn validate_discovery_endpoints(
+    config: &OidcClientConfig,
+    discovery: &Discovery,
+) -> Result<(), OidcError> {
+    endpoint_ok(
+        &discovery.authorization_endpoint,
+        config.allow_insecure_http,
+        config.allow_private_network,
+        "authorization_endpoint",
+    )?;
+    endpoint_ok(
+        &discovery.token_endpoint,
+        config.allow_insecure_http,
+        config.allow_private_network,
+        "token_endpoint",
+    )?;
+    endpoint_ok(
+        &discovery.jwks_uri,
+        config.allow_insecure_http,
+        config.allow_private_network,
+        "jwks_uri",
+    )?;
+    Ok(())
 }
 
 /// Fetches and validates the provider discovery document.
@@ -99,15 +168,24 @@ pub async fn discover_config(
     config: &OidcClientConfig,
 ) -> Result<Discovery, OidcError> {
     let issuer = config.issuer.trim_end_matches('/');
+    endpoint_ok(
+        issuer,
+        config.allow_insecure_http,
+        config.allow_private_network,
+        "issuer",
+    )?;
     let url = format!("{issuer}/.well-known/openid-configuration");
-    let response = client()?.get(&url).send().await?;
+    let response = client(config.allow_private_network)?
+        .get(&url)
+        .send()
+        .await?;
     if !response.status().is_success() {
         return Err(OidcError(format!(
             "discovery returned HTTP {}",
             response.status()
         )));
     }
-    let bytes = response.bytes().await?;
+    let bytes = bounded_body(response).await?;
     if bytes.len() > 1_048_576 {
         return Err(OidcError("discovery document is too large".into()));
     }
@@ -120,12 +198,7 @@ pub async fn discover_config(
             "discovery issuer does not match the configured issuer".into(),
         ));
     }
-    let _ = endpoint_ok(
-        &discovery.authorization_endpoint,
-        config.allow_insecure_http,
-    )?;
-    let _ = endpoint_ok(&discovery.token_endpoint, config.allow_insecure_http)?;
-    let _ = endpoint_ok(&discovery.jwks_uri, config.allow_insecure_http)?;
+    validate_discovery_endpoints(config, &discovery)?;
     Ok(discovery)
 }
 /// Exchanges an authorization code for tokens.
@@ -160,18 +233,21 @@ pub async fn exchange_code_config(
         ("code_verifier", code_verifier),
         ("client_id", config.client_id.as_str()),
     ];
-    let http = client()?;
+    let token_url = endpoint_ok(
+        &discovery.token_endpoint,
+        config.allow_insecure_http,
+        config.allow_private_network,
+        "token_endpoint",
+    )?;
+    let http = client(config.allow_private_network)?;
     let response = if config.client_secret.is_empty() {
-        http.post(&discovery.token_endpoint)
-            .form(&form)
-            .send()
-            .await?
+        http.post(token_url.as_str()).form(&form).send().await?
     } else {
         // RFC 6749 §2.3.1: HTTP Basic is the standard confidential-client
         // authentication. Some providers only accept the form field, so a
         // failed Basic attempt is retried once with client_secret in the body.
         let basic = http
-            .post(&discovery.token_endpoint)
+            .post(token_url.as_str())
             .basic_auth(&config.client_id, Some(&config.client_secret))
             .form(&form)
             .send()
@@ -181,10 +257,7 @@ pub async fn exchange_code_config(
         } else {
             let mut form = form.clone();
             form.push(("client_secret", config.client_secret.as_str()));
-            http.post(&discovery.token_endpoint)
-                .form(&form)
-                .send()
-                .await?
+            http.post(token_url.as_str()).form(&form).send().await?
         }
     };
     if !response.status().is_success() {
@@ -193,7 +266,7 @@ pub async fn exchange_code_config(
             response.status()
         )));
     }
-    let bytes = response.bytes().await?;
+    let bytes = bounded_body(response).await?;
     if bytes.len() > 1_048_576 {
         return Err(OidcError("token response is too large".into()));
     }
@@ -202,21 +275,39 @@ pub async fn exchange_code_config(
 }
 /// Fetches the provider JWKS.
 pub async fn jwks(
-    _provider: &console_oidc_provider::Model,
+    provider: &console_oidc_provider::Model,
     discovery: &Discovery,
 ) -> Result<JwkSet, OidcError> {
-    fetch_jwks(discovery).await
+    fetch_jwks(
+        discovery,
+        provider.allow_private_network,
+        provider.allow_insecure_http,
+    )
+    .await
 }
 
-pub async fn fetch_jwks(discovery: &Discovery) -> Result<JwkSet, OidcError> {
-    let response = client()?.get(&discovery.jwks_uri).send().await?;
+pub async fn fetch_jwks(
+    discovery: &Discovery,
+    allow_private_network: bool,
+    allow_insecure_http: bool,
+) -> Result<JwkSet, OidcError> {
+    let jwks_url = endpoint_ok(
+        &discovery.jwks_uri,
+        allow_insecure_http,
+        allow_private_network,
+        "jwks_uri",
+    )?;
+    let response = client(allow_private_network)?
+        .get(jwks_url.as_str())
+        .send()
+        .await?;
     if !response.status().is_success() {
         return Err(OidcError(format!(
             "JWKS endpoint returned HTTP {}",
             response.status()
         )));
     }
-    let bytes = response.bytes().await?;
+    let bytes = bounded_body(response).await?;
     if bytes.len() > 1_048_576 {
         return Err(OidcError("JWKS document is too large".into()));
     }
@@ -242,6 +333,79 @@ pub fn validate_id_token(
     )
 }
 
+fn jwk_usable_for_signature(
+    jwk: &Jwk,
+    alg: Algorithm,
+) -> Result<(), OidcError> {
+    if let Some(key_use) = &jwk.common.public_key_use {
+        if *key_use != PublicKeyUse::Signature {
+            return Err(OidcError(
+                "JWK is not intended for signature verification".into(),
+            ));
+        }
+    }
+    if let Some(operations) = &jwk.common.key_operations {
+        if !operations.contains(&KeyOperations::Verify) {
+            return Err(OidcError(
+                "JWK key_ops does not permit signature verification".into(),
+            ));
+        }
+    }
+    if let Some(key_alg) = jwk.common.key_algorithm {
+        if key_alg != KeyAlgorithm::from(alg) {
+            return Err(OidcError(
+                "JWK alg does not match the ID token alg".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn select_verification_jwk<'a>(
+    jwks: &'a JwkSet,
+    kid: Option<&str>,
+    alg: Algorithm,
+) -> Result<&'a Jwk, OidcError> {
+    match kid {
+        Some(kid) => {
+            let mut matches = jwks
+                .keys
+                .iter()
+                .filter(|jwk| jwk.common.key_id.as_deref() == Some(kid));
+            let Some(jwk) = matches.next() else {
+                return Err(OidcError(
+                    "JWKS contains no key matching the ID token kid".into(),
+                ));
+            };
+            if matches.next().is_some() {
+                return Err(OidcError(
+                    "JWKS contains duplicate keys for the ID token kid".into(),
+                ));
+            }
+            jwk_usable_for_signature(jwk, alg)?;
+            Ok(jwk)
+        },
+        None => {
+            let usable: Vec<&Jwk> = jwks
+                .keys
+                .iter()
+                .filter(|jwk| jwk_usable_for_signature(jwk, alg).is_ok())
+                .collect();
+            match usable.as_slice() {
+                [jwk] => Ok(*jwk),
+                [] => Err(OidcError(
+                    "JWKS contains no usable key for ID token verification"
+                        .into(),
+                )),
+                _ => Err(OidcError(
+                    "JWKS contains multiple usable keys and the ID token has no kid"
+                        .into(),
+                )),
+            }
+        },
+    }
+}
+
 pub fn validate_id_token_config(
     config: &OidcClientConfig,
     jwks: &JwkSet,
@@ -252,16 +416,8 @@ pub fn validate_id_token_config(
     if !allowed_algorithm(header.alg) {
         return Err(OidcError("ID token uses a disallowed algorithm".into()));
     }
-    let key = match header.kid.as_deref().and_then(|kid| jwks.find(kid)) {
-        Some(jwk) => DecodingKey::from_jwk(jwk)?,
-        None => {
-            let jwk = jwks
-                .keys
-                .first()
-                .ok_or_else(|| OidcError("JWKS contains no keys".into()))?;
-            DecodingKey::from_jwk(jwk)?
-        },
-    };
+    let jwk = select_verification_jwk(jwks, header.kid.as_deref(), header.alg)?;
+    let key = DecodingKey::from_jwk(jwk)?;
     let mut validation = Validation::new(header.alg);
     validation.leeway = 60;
     validation.set_issuer(&[config.issuer.trim_end_matches('/')]);
@@ -342,9 +498,118 @@ mod tests {
 
     #[test]
     fn endpoints_require_https_unless_insecure_is_allowed() {
-        assert!(endpoint_ok("https://idp.example.com/token", false).is_ok());
-        assert!(endpoint_ok("http://idp.example.com/token", false).is_err());
-        assert!(endpoint_ok("http://idp.example.com/token", true).is_ok());
+        assert!(endpoint_ok(
+            "https://idp.example.com/token",
+            false,
+            false,
+            "token_endpoint"
+        )
+        .is_ok());
+        assert!(endpoint_ok(
+            "http://idp.example.com/token",
+            false,
+            false,
+            "token_endpoint"
+        )
+        .is_err());
+        assert!(endpoint_ok(
+            "http://idp.example.com/token",
+            true,
+            false,
+            "token_endpoint"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn private_target_literals_require_private_network_opt_in() {
+        for private in [
+            "https://127.0.0.1/token",
+            "https://10.0.0.5/token",
+            "https://192.168.1.1/token",
+            "https://[fd00::1]/token",
+        ] {
+            assert!(
+                endpoint_ok(private, false, false, "token_endpoint").is_err(),
+                "expected rejection: {private}"
+            );
+        }
+        assert!(endpoint_ok(
+            "https://127.0.0.1/token",
+            false,
+            true,
+            "token_endpoint"
+        )
+        .is_ok());
+        assert!(endpoint_ok(
+            "https://10.0.0.5/token",
+            false,
+            true,
+            "token_endpoint"
+        )
+        .is_ok());
+        assert!(endpoint_ok(
+            "https://192.168.1.1/token",
+            false,
+            true,
+            "token_endpoint"
+        )
+        .is_ok());
+        assert!(endpoint_ok(
+            "https://100.100.100.200/token",
+            false,
+            true,
+            "token_endpoint"
+        )
+        .is_err());
+        assert!(endpoint_ok(
+            "https://[fd20:ce::254]/token",
+            false,
+            true,
+            "token_endpoint"
+        )
+        .is_err());
+        assert!(endpoint_ok(
+            "https://user:pass@127.0.0.1/token",
+            false,
+            true,
+            "token_endpoint"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn discovery_endpoints_reject_private_literals_unless_opted_in() {
+        let mut config = OidcClientConfig {
+            issuer: "https://idp.example.com".to_string(),
+            client_id: "client".to_string(),
+            client_secret: String::new(),
+            allow_insecure_http: false,
+            allow_private_network: false,
+        };
+        let discovery = Discovery {
+            issuer: "https://idp.example.com".to_string(),
+            authorization_endpoint: "https://idp.example.com/authorize".into(),
+            token_endpoint: "https://127.0.0.1:8443/token".into(),
+            jwks_uri: "https://10.0.0.5/jwks".into(),
+            end_session_endpoint: None,
+        };
+        assert!(validate_discovery_endpoints(&config, &discovery).is_err());
+        config.allow_private_network = true;
+        assert!(validate_discovery_endpoints(&config, &discovery).is_ok());
+    }
+
+    #[tokio::test]
+    async fn discover_rejects_private_issuer_literal_before_network() {
+        let config = OidcClientConfig {
+            issuer: "https://127.0.0.1:8443".to_string(),
+            client_id: "client".to_string(),
+            client_secret: String::new(),
+            allow_insecure_http: false,
+            allow_private_network: false,
+        };
+        let err = discover_config(&config).await.unwrap_err();
+        assert!(err.0.contains("private network"));
     }
 
     #[test]
@@ -512,5 +777,103 @@ mod token_tests {
             "nonce-1"
         )
         .is_ok());
+    }
+
+    fn token_with_header(
+        header: Header,
+        nonce: &str,
+        audience: serde_json::Value,
+    ) -> String {
+        let now = chrono::Utc::now().timestamp();
+        let claims = json!({
+            "iss": "https://issuer.test",
+            "aud": audience,
+            "sub": "subject-1",
+            "nonce": nonce,
+            "email": "user@example.com",
+            "email_verified": true,
+            "iat": now,
+            "exp": now + 300
+        });
+        encode(
+            &header,
+            &claims,
+            &EncodingKey::from_rsa_pem(TEST_KEY.as_bytes()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn jwks_kid_must_match_when_present() {
+        let provider = provider();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("missing-key".into());
+        let token =
+            token_with_header(header, "nonce-1", json!("console-client"));
+        let err = validate_id_token(&provider, &jwks(), &token, "nonce-1")
+            .unwrap_err();
+        assert!(err.0.contains("kid"));
+    }
+
+    #[test]
+    fn jwks_without_kid_requires_a_single_usable_key() {
+        let provider = provider();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = None;
+        let token =
+            token_with_header(header, "nonce-1", json!("console-client"));
+        assert!(
+            validate_id_token(&provider, &jwks(), &token, "nonce-1").is_ok()
+        );
+
+        let mut multiple = jwks();
+        let mut second = multiple.keys[0].clone();
+        second.common.key_id = Some("second-key".into());
+        multiple.keys.push(second);
+        let err = validate_id_token(&provider, &multiple, &token, "nonce-1")
+            .unwrap_err();
+        assert!(err.0.contains("no kid"));
+    }
+
+    #[test]
+    fn jwks_rejects_incompatible_use_key_ops_or_alg() {
+        let provider = provider();
+        let token = token("nonce-1", "console-client");
+        let mut encryption = jwks();
+        encryption.keys[0].common.public_key_use =
+            Some(PublicKeyUse::Encryption);
+        assert!(validate_id_token(&provider, &encryption, &token, "nonce-1")
+            .is_err());
+
+        let mut sign_only = jwks();
+        sign_only.keys[0].common.key_operations =
+            Some(vec![KeyOperations::Sign]);
+        assert!(validate_id_token(&provider, &sign_only, &token, "nonce-1")
+            .is_err());
+
+        let mut wrong_alg = jwks();
+        wrong_alg.keys[0].common.key_algorithm = Some(KeyAlgorithm::RS512);
+        let err = validate_id_token(&provider, &wrong_alg, &token, "nonce-1")
+            .unwrap_err();
+        assert!(err.0.contains("alg"));
+    }
+
+    #[test]
+    fn client_config_debug_redacts_client_secret() {
+        let mut provider = provider();
+        provider.client_secret = "very-secret-value".to_string();
+        let config = OidcClientConfig::from(&provider);
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("very-secret-value"));
+    }
+
+    #[test]
+    fn client_config_preserves_provider_private_network_opt_in() {
+        let mut provider = provider();
+        provider.allow_private_network = false;
+        assert!(!OidcClientConfig::from(&provider).allow_private_network);
+        provider.allow_private_network = true;
+        assert!(OidcClientConfig::from(&provider).allow_private_network);
     }
 }

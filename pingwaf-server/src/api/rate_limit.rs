@@ -288,6 +288,15 @@ fn portal_bucket_for(
         ("GET", "/oauth2/authorize") => {
             Some(("sso_oidc_authorize", SSO_AUTHORIZE))
         },
+        ("GET", "/auth-center/oauth2/authorize") => {
+            Some(("auth_center_authorize", SSO_AUTHORIZE))
+        },
+        ("GET", "/auth-center/oauth2/callback") => {
+            Some(("auth_center_callback", OIDC_CALLBACK))
+        },
+        ("POST", "/auth-center/oauth2/token") => {
+            Some(("auth_center_token", SSO_TOKEN_EXCHANGE))
+        },
         _ => None,
     }
 }
@@ -495,6 +504,34 @@ mod tests {
         );
         assert!(portal_bucket_for(&axum::http::Method::GET, "/oauth2/jwks")
             .is_none());
+    }
+
+    #[test]
+    fn auth_center_endpoints_share_the_portal_rate_limits() {
+        assert_eq!(
+            portal_bucket_for(
+                &axum::http::Method::GET,
+                "/auth-center/oauth2/authorize"
+            )
+            .map(|(bucket, _)| bucket),
+            Some("auth_center_authorize")
+        );
+        assert_eq!(
+            portal_bucket_for(
+                &axum::http::Method::GET,
+                "/auth-center/oauth2/callback"
+            )
+            .map(|(bucket, _)| bucket),
+            Some("auth_center_callback")
+        );
+        assert_eq!(
+            portal_bucket_for(
+                &axum::http::Method::POST,
+                "/auth-center/oauth2/token"
+            )
+            .map(|(bucket, _)| bucket),
+            Some("auth_center_token")
+        );
     }
 
     #[test]

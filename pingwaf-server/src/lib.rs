@@ -12,6 +12,7 @@ pub mod ai;
 pub mod api;
 pub mod asn;
 pub mod auth;
+pub mod auth_center;
 pub mod boot_history;
 pub mod config;
 pub mod config_backup;
@@ -29,6 +30,7 @@ pub mod mcp;
 pub mod migration;
 pub mod models;
 pub mod monitoring;
+mod net_policy;
 pub mod notify;
 pub mod pki;
 pub mod site_cert;
@@ -237,6 +239,8 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
         control_tls: control_tls.clone(),
         protection: Arc::new(api::self_protection::SelfProtection::new()),
         unified_auth: api::unified_auth::PortalRuntime::default(),
+        auth_center_runtime:
+            crate::auth_center::runtime::AuthCenterRuntime::default(),
     };
 
     // All-in-one: the embedded data plane issues ACME certificates into its
@@ -345,6 +349,37 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
             "could not read unified auth settings; portal not started"
         ),
     }
+
+    // ── 6h. Unified authentication platform facade (loopback only) ──────────
+    match crate::auth_center::runtime::cleanup_expired(&db).await {
+        Ok((flows, codes)) if flows > 0 || codes > 0 => {
+            tracing::info!(
+                flows,
+                codes,
+                "unified authentication platform expired state pruned at startup"
+            );
+        },
+        Ok(_) => {},
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "unified authentication platform startup state cleanup failed"
+            );
+        },
+    }
+    // Bind the loopback listener on every control-plane instance regardless
+    // of the current `enabled` setting: disabling the platform is enforced by
+    // the handlers returning 404, while multi-replica deployments need every
+    // instance ready when another replica flips the setting.
+    if let Err(message) = state.auth_center_runtime.ensure_started(&state).await
+    {
+        tracing::error!(
+            %message,
+            "unified authentication platform listener could not start; supervisor will retry"
+        );
+    }
+    let _auth_center_supervisor =
+        state.auth_center_runtime.spawn_supervisor(state.clone());
 
     // ── 7. HTTP (Axum) ───────────────────────────────────────────────────────
     let http_listener = TcpListener::bind(http_addr).await.map_err(|err| {

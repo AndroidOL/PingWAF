@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -97,6 +97,7 @@ pub fn routes() -> Router<AppState> {
 #[derive(Debug, Serialize)]
 struct SettingsView {
     enabled: bool,
+    listener_running: bool,
     public_url: String,
     master_secret_configured: bool,
     key_configured: bool,
@@ -122,6 +123,7 @@ fn default_settings() -> auth_center_setting::Model {
         jwk_x: String::new(),
         jwk_y: String::new(),
         kid: String::new(),
+        config_version: 1,
         updated_at: Utc::now(),
     }
 }
@@ -158,9 +160,13 @@ async fn load_settings(
     decrypt_settings_row(row)
 }
 
-fn settings_view(row: &auth_center_setting::Model) -> SettingsView {
+fn settings_view(
+    row: &auth_center_setting::Model,
+    listener_running: bool,
+) -> SettingsView {
     SettingsView {
         enabled: row.enabled,
+        listener_running,
         public_url: row.public_url.clone(),
         master_secret_configured: !row.master_secret.is_empty(),
         key_configured: !row.private_key_der_b64.is_empty()
@@ -177,7 +183,8 @@ async fn get_settings(
     _admin: AdminUser,
 ) -> Result<Json<SettingsView>, ApiError> {
     let row = load_settings(&state.db).await?;
-    Ok(Json(settings_view(&row)))
+    let listener_running = state.auth_center_runtime.is_running().await;
+    Ok(Json(settings_view(&row, listener_running)))
 }
 
 async fn update_settings(
@@ -256,8 +263,14 @@ async fn update_settings(
     // every in-flight flow and issued code stale: callback/token would use the
     // new origin or the old browser page would post to a different Origin.
     // Persist the settings update and invalidation in one transaction.
-    let settings_changed =
-        public_url != current.public_url || enabled != current.enabled;
+    let settings_changed = public_url != current.public_url
+        || enabled != current.enabled
+        || material_changed;
+    let next_config_version = if settings_changed {
+        current.config_version.saturating_add(1)
+    } else {
+        current.config_version.max(1)
+    };
     let txn = state.db.begin().await?;
     let write_result = async move {
         let row = if let Some(existing) = raw_existing {
@@ -269,6 +282,7 @@ async fn update_settings(
             active.jwk_x = Set(material.jwk_x);
             active.jwk_y = Set(material.jwk_y);
             active.kid = Set(material.kid);
+            active.config_version = Set(next_config_version);
             active.updated_at = Set(now);
             active.update(&txn).await?
         } else {
@@ -281,6 +295,7 @@ async fn update_settings(
                 jwk_x: Set(material.jwk_x),
                 jwk_y: Set(material.jwk_y),
                 kid: Set(material.kid),
+                config_version: Set(1),
                 updated_at: Set(now),
             };
             insert.insert(&txn).await?
@@ -294,7 +309,8 @@ async fn update_settings(
     }
     .await;
     let row = write_result?;
-    Ok(Json(settings_view(&row)))
+    let listener_running = state.auth_center_runtime.is_running().await;
+    Ok(Json(settings_view(&row, listener_running)))
 }
 
 // ─── Plugins ──────────────────────────────────────────────────────────────
@@ -479,6 +495,7 @@ async fn create_provider(
         kind: Set(kind.clone()),
         enabled: Set(payload.enabled.unwrap_or(true)),
         config: Set(config),
+        config_version: Set(1),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -569,10 +586,12 @@ async fn update_provider(
         None => row.config.clone(),
     };
     let enabled = payload.enabled.unwrap_or(row.enabled);
+    let next_config_version = row.config_version.saturating_add(1);
     let mut active: auth_provider::ActiveModel = row.into();
     active.name = Set(name.clone());
     active.enabled = Set(enabled);
     active.config = Set(config);
+    active.config_version = Set(next_config_version);
     active.updated_at = Set(Utc::now());
     let txn = state.db.begin().await?;
     let updated = active.update(&txn).await?;
@@ -962,6 +981,12 @@ async fn create_binding(
         }
     }
     let provider = load_provider(&state, payload.provider_id).await?;
+    let enabled = payload.enabled.unwrap_or(false);
+    if enabled && !provider.enabled {
+        return Err(ApiError::BadRequest(
+            "cannot enable a binding for a disabled provider".to_string(),
+        ));
+    }
     let plugin = provider_plugin(&provider.kind)?;
     if plugin.validate_provider_config(&provider.config).is_err() {
         return Err(ApiError::BadRequest(
@@ -1010,8 +1035,9 @@ async fn create_binding(
         provider_id: Set(provider.id),
         consumer_kind: Set(kind.clone()),
         consumer_id: Set(payload.consumer_id),
-        enabled: Set(payload.enabled.unwrap_or(false)),
+        enabled: Set(enabled),
         config: Set(config),
+        config_version: Set(1),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -1063,11 +1089,18 @@ async fn update_binding(
         .validate_binding_config(&config, &merged_secrets)
         .map_err(ApiError::BadRequest)?;
     let enabled = payload.enabled.unwrap_or(row.enabled);
+    if enabled && !provider.enabled {
+        return Err(ApiError::BadRequest(
+            "cannot enable a binding for a disabled provider".to_string(),
+        ));
+    }
     let now = Utc::now();
+    let next_config_version = row.config_version.saturating_add(1);
     let txn = state.db.begin().await?;
     let mut active: auth_provider_binding::ActiveModel = row.into();
     active.enabled = Set(enabled);
     active.config = Set(config);
+    active.config_version = Set(next_config_version);
     active.updated_at = Set(now);
     let updated = active.update(&txn).await?;
     if merged_secrets != existing {
@@ -1098,6 +1131,10 @@ async fn delete_binding(
     let id = parse_uuid(&binding_id, "binding id")?;
     let row = load_binding(&state, id).await?;
     let txn = state.db.begin().await?;
+    let _locked = auth_provider_binding::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?;
     invalidate_flows_for_bindings(&txn, &[id]).await?;
     auth_provider_binding::Entity::delete_by_id(id)
         .exec(&txn)
@@ -1167,6 +1204,7 @@ async fn consumer_binding_views(
     let providers: HashMap<Uuid, auth_provider::Model> =
         auth_provider::Entity::find()
             .filter(auth_provider::Column::Id.is_in(provider_ids))
+            .filter(auth_provider::Column::Enabled.eq(true))
             .all(&state.db)
             .await?
             .into_iter()
@@ -1360,6 +1398,7 @@ mod tests {
                 jwk_x text NOT NULL DEFAULT '',
                 jwk_y text NOT NULL DEFAULT '',
                 kid text NOT NULL DEFAULT '',
+                config_version bigint NOT NULL DEFAULT 1,
                 updated_at timestamptz NOT NULL
             )",
         )
@@ -1372,6 +1411,7 @@ mod tests {
                 kind text NOT NULL,
                 enabled boolean NOT NULL DEFAULT true,
                 config jsonb NOT NULL DEFAULT '{}'::jsonb,
+                config_version bigint NOT NULL DEFAULT 1,
                 created_at timestamptz NOT NULL,
                 updated_at timestamptz NOT NULL
             )",
@@ -1386,6 +1426,7 @@ mod tests {
                 consumer_id uuid,
                 enabled boolean NOT NULL DEFAULT false,
                 config jsonb NOT NULL DEFAULT '{}'::jsonb,
+                config_version bigint NOT NULL DEFAULT 1,
                 created_at timestamptz NOT NULL,
                 updated_at timestamptz NOT NULL
             )",
@@ -1406,6 +1447,10 @@ mod tests {
             "CREATE TEMP TABLE auth_center_flows (
                 state_hash text PRIMARY KEY,
                 binding_id uuid NOT NULL,
+                settings_version bigint NOT NULL DEFAULT 1,
+                provider_version bigint NOT NULL DEFAULT 1,
+                binding_version bigint NOT NULL DEFAULT 1,
+                processing_at timestamptz,
                 nonce text NOT NULL DEFAULT '',
                 pkce_verifier text NOT NULL DEFAULT '',
                 redirect_uri text NOT NULL DEFAULT '',
@@ -1426,6 +1471,9 @@ mod tests {
             "CREATE TEMP TABLE auth_center_codes (
                 code_hash text PRIMARY KEY,
                 binding_id uuid NOT NULL,
+                settings_version bigint NOT NULL DEFAULT 1,
+                provider_version bigint NOT NULL DEFAULT 1,
+                binding_version bigint NOT NULL DEFAULT 1,
                 client_id text NOT NULL,
                 redirect_uri text NOT NULL,
                 nonce text NOT NULL DEFAULT '',
@@ -1838,12 +1886,93 @@ mod tests {
             .unwrap();
         assert_eq!((flows, codes), (1, 1));
 
+        let raw_settings = auth_center_setting::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            raw_settings.config_version >= 2,
+            "settings changes must bump config_version"
+        );
+        let raw_provider = auth_provider::Entity::find_by_id(provider.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            raw_provider.config_version >= 2,
+            "provider updates must bump config_version"
+        );
+        let raw_binding = auth_provider_binding::Entity::find_by_id(binding.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            raw_binding.config_version >= 2,
+            "binding updates must bump config_version"
+        );
+
         let Json(consumer_list) =
             console_consumer_bindings(State(state.clone()), admin())
                 .await
                 .unwrap();
         assert_eq!(consumer_list.len(), 1);
         assert_eq!(consumer_list[0].id, binding.id);
+
+        let Json(provider_disabled) = update_provider(
+            State(state.clone()),
+            admin(),
+            Path(provider.id.to_string()),
+            Json(UpdateProviderRequest {
+                enabled: Some(false),
+                ..UpdateProviderRequest::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!provider_disabled.enabled);
+        let Json(consumer_list) =
+            console_consumer_bindings(State(state.clone()), admin())
+                .await
+                .unwrap();
+        assert!(
+            consumer_list.is_empty(),
+            "disabled providers must not appear in consumer binding lists"
+        );
+        let enable_binding = update_binding(
+            State(state.clone()),
+            admin(),
+            Path(binding.id.to_string()),
+            Json(UpdateBindingRequest {
+                enabled: Some(true),
+                config: None,
+                secrets: BTreeMap::new(),
+            }),
+        )
+        .await;
+        assert!(
+            enable_binding.is_err(),
+            "enabling a binding for a disabled provider must be rejected"
+        );
+        let create_for_disabled = create_binding(
+            State(state.clone()),
+            admin(),
+            Json(CreateBindingRequest {
+                provider_id: provider.id,
+                consumer_kind: "portal".to_string(),
+                consumer_id: None,
+                enabled: Some(true),
+                config: json!({"client_id": "portal-client"}),
+                secrets: BTreeMap::new(),
+            }),
+        )
+        .await;
+        assert!(
+            create_for_disabled.is_err(),
+            "creating an enabled binding for a disabled provider must be rejected"
+        );
 
         let _ = delete_binding(
             State(state.clone()),

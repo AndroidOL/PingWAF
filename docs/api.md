@@ -4814,6 +4814,7 @@ can show what a delete or a disable would affect before it is attempted.
 **Response (200):**
 ```json
 [ { "id": "uuid", "name": "keycloak", "enabled": true,
+    "allow_private_network": false,
     "issuer": "https://idp.example.com/realms/main",
     "client_id": "pingap", "client_secret": "***",
     "scopes": ["openid", "email", "profile"],
@@ -4842,13 +4843,18 @@ discovery URL is built by appending `/.well-known/openid-configuration`);
 `client_id` is 1–255 characters; `client_secret` is optional, at most 1024
 characters; `scopes` (optional) are deduplicated with `openid` forced first,
 at most 32 entries of at most 128 characters without whitespace. `enabled`
-defaults to `true`.
+defaults to `true`. `allow_private_network` defaults to `false`; existing
+providers are backfilled with `true` by migration `000133` so upgrades keep
+their previously unconditional private-network access explicit. Private-network
+access is applied consistently to discovery, token exchange and JWKS; link-local
+and cloud metadata endpoints stay blocked even when it is enabled.
 
 **Request:**
 ```json
 {
   "name": "keycloak",
   "enabled": true,
+  "allow_private_network": false,
   "issuer": "https://idp.example.com/realms/main/",
   "client_id": "pingap",
   "client_secret": "s3cret",
@@ -4869,8 +4875,9 @@ Update a provider; every field is optional and an omitted field keeps its
 value. `client_secret` follows the mask round-trip: omitted or `null` keeps
 the stored secret, sending the `***` mask keeps it too (rejected with `400`
 when nothing is stored — there is no old value to keep), any other value
-replaces it and `""` clears it. `scopes`, when present, replaces the whole
-list (same normalisation as create).
+replaces it and `""` clears it. `allow_private_network` toggles private-network
+access when present and otherwise keeps its value. `scopes`, when present,
+replaces the whole list (same normalisation as create).
 
 Sites that reference the provider are re-pushed their configuration
 immediately, so the data plane enforces the new settings without waiting for
@@ -7325,7 +7332,10 @@ The authentication-center tables (`auth_center_settings`, `auth_providers`,
 `auth_provider_bindings`, `auth_binding_secrets`, `auth_center_flows`,
 `auth_center_codes`) are **not** included in configuration versions/snapshots
 or `config-backups` upload/restore in this release; those operations leave them
-untouched. Back them up through PostgreSQL-level backups instead.
+untouched. Back them up through PostgreSQL-level backups instead. Short-lived
+flow and code rows hold PKCE state, nonces and filtered identity claims in
+plaintext for their TTL; they are removed on expiry/consumption, and database
+read access and backups should be protected accordingly.
 
 #### Scope and boundaries
 
@@ -7344,22 +7354,32 @@ provider and issuer, filters claims and issues downstream OIDC tokens. It does
 **not** merge accounts across providers, create local users or grant
 Console/Portal/Site permissions — those remain consumer responsibilities. Do not
 use email as a cross-provider identity key; the same email from two providers
-remains a different `sub`. Changing the platform `public_url` or enabled state
-invalidates all unfinished login flows and issued authorization codes in the
-same transaction; changing a provider, binding or binding secret invalidates the
-affected bindings' unfinished flows and issued authorization codes. A stale flow
-or code can therefore not complete against the old configuration; the consumer
-simply restarts login.
+remains a different `sub`. Settings, providers and bindings each carry a monotonic
+configuration version. A login flow records the versions captured at authorize
+time and is claimed atomically for processing by a single callback; before
+issuing a code, the callback locks the settings/provider/binding/flow rows in a
+transaction and revalidates the versions. The token endpoint also locks the
+settings/provider/binding and code rows, rejects codes whose recorded versions
+no longer match, and consumes the code in the same transaction. Changing the
+platform `public_url` or enabled state invalidates all unfinished login flows
+and issued authorization codes in the same transaction; changing a provider,
+binding or binding secret increments its version and invalidates the affected
+bindings' unfinished flows and issued authorization codes. A stale flow or code
+can therefore not complete against the old configuration, including callbacks
+already in flight; the consumer simply restarts login.
 
 #### Cluster deployment and security notes
 
 Each control-plane instance binds its own loopback listener unconditionally at
 startup, regardless of the current `enabled` setting; while the platform is
-disabled the facade handlers return `404`. The reverse proxy forwards the public
-`public_url` to that instance's local listener. Enabling or disabling the
-platform through any replica takes effect on all replicas immediately because
-every request reads the shared settings row, so no per-instance start/stop
-reconciliation is needed. All instances must share the same database, the same
+disabled the facade handlers return `404`. A background supervisor retries a
+failed bind at a bounded interval and restarts the listener if its task exits;
+the settings endpoints report `listener_running` so operators can distinguish
+the configured enabled flag from the actual listener state. The reverse proxy
+forwards the public `public_url` to that instance's local listener. Enabling or
+disabling the platform through any replica takes effect on all replicas
+immediately because every request reads the shared settings row, so no
+per-instance start/stop reconciliation is needed. All instances must share the same database, the same
 `PINGWAF_SECRET_KEY` and the same platform signing material (flows and codes
 live in the database, so Callback/Token may land on different instances); when
 multiple instances share a host, give each a distinct `PINGWAF_AUTH_CENTER_ADDR`.
@@ -7369,9 +7389,10 @@ must be updated together.
 
 ### GET /auth-center/settings
 
-Return the singleton platform settings: `enabled`, `public_url`,
-`master_secret_configured`, `key_configured`, `kid` and `updated_at`. Key
-material is never returned.
+Return the singleton platform settings: `enabled`, `listener_running`,
+`public_url`, `master_secret_configured`, `key_configured`, `kid` and
+`updated_at`. `listener_running` reflects the process-local loopback listener
+state; key material is never returned.
 
 ### PUT /auth-center/settings
 
@@ -7379,8 +7400,9 @@ Update `enabled` and/or `public_url`. `public_url` must be an HTTPS origin
 (HTTP is only allowed for localhost/loopback) without a path, credentials,
 query or fragment; enabling requires a non-empty URL. Missing master secret and
 ES256 signing material are generated once and kept stable on later saves.
-Changing `enabled` or `public_url` invalidates all unfinished login flows and
-issued authorization codes in the same transaction.
+Changing `enabled`, `public_url` or signing/master material bumps the settings
+configuration version and invalidates all unfinished login flows and issued
+authorization codes in the same transaction.
 
 ### GET /auth-center/plugins
 
@@ -7412,8 +7434,9 @@ answer `400`.
 
 Update `name`, `enabled` and/or `config`. `kind` cannot be changed. Config is
 revalidated and normalised by the plugin; a duplicate name answers `400`.
-Updating a provider invalidates all unfinished login flows and issued
-authorization codes belonging to its bindings.
+Updating a provider bumps its configuration version and invalidates all
+unfinished login flows and issued authorization codes belonging to its
+bindings; an already-running callback will fail its version recheck.
 
 ### DELETE /auth-center/providers/{provider_id}
 
@@ -7439,10 +7462,10 @@ Each item includes provider name/kind, consumer target, `enabled`, binding
 Create a binding for a provider. `consumer_kind=console|portal` requires
 `consumer_id` to be omitted; `consumer_kind=site` requires an existing site id
 and each site may have only one binding. `config` is validated by the provider
-plugin: OIDC accepts `client_id`, optional `scopes`, `extra_claims` and
-`auto_provision`. `secrets` accepts declared fields such as `client_secret`
+plugin: OIDC accepts `client_id`, optional `scopes` and `extra_claims`. `secrets` accepts declared fields such as `client_secret`
 (max 1024 characters); unknown fields are rejected. Duplicate provider/consumer
-targets answer `400`; an already-bound site answers `409 conflict`.
+targets answer `400`; an already-bound site answers `409 conflict`; an enabled
+binding requires an enabled provider (otherwise `400`).
 
 ### GET /auth-center/bindings/{binding_id}
 
@@ -7453,9 +7476,12 @@ Return one binding in the list shape with masked secrets.
 Update `enabled`, `config` and/or `secrets`; provider and consumer target are
 immutable. Secret round-trip: omitted keeps stored, `"***"` keeps a stored
 secret (refused with `400` when none exists), `""` clears, any other value
-replaces. Config and merged secrets are revalidated by the provider plugin.
-Updating a binding or its secrets invalidates that binding's unfinished login
-flows and issued authorization codes. Deleting a site cascades to its site
+replaces. Config and merged secrets are revalidated by the provider plugin; an enabled
+binding requires an enabled provider (otherwise `400`).
+Updating a binding or its secrets bumps the binding configuration version and
+invalidates that binding's unfinished login flows and issued authorization
+codes; an already-running callback or token exchange using the old version is
+rejected. Deleting a site cascades to its site
 binding, stored secrets, unfinished flows and issued codes through the
 database foreign key.
 
@@ -7472,17 +7498,19 @@ test. Returns `{ "ok": true, "kind", "details" }`; upstream failures answer
 
 ### GET /auth-center/consumers/site/{site_id}/bindings
 
-Return enabled site bindings for the current site as minimal items (`id`,
-`provider_id`, `provider_name`, `provider_kind`). Requires site read access
+Return enabled site bindings whose provider is also enabled for the current
+site as minimal items (`id`, `provider_id`, `provider_name`, `provider_kind`). Requires site read access
 (owner or administrator), matching `GET /sites/{site_id}/oidc`.
 
 ### GET /auth-center/consumers/console/bindings
 
-Return enabled console bindings as minimal items; administrators only.
+Return enabled console bindings whose provider is also enabled as minimal
+items; administrators only.
 
 ### GET /auth-center/consumers/portal/bindings
 
-Return enabled portal bindings as minimal items; administrators only.
+Return enabled portal bindings whose provider is also enabled as minimal
+items; administrators only.
 
 ### Unified authentication platform OIDC Provider facade
 
@@ -7516,11 +7544,13 @@ then redirects to the upstream OIDC provider.
 
 ### GET /auth-center/oauth2/callback
 
-Upstream OIDC callback. Validates state cookie and one-time flow row, exchanges
-the upstream code, validates the upstream ID token/nonce, filters claims by
-scope and configured `extra_claims`, stores a one-time platform authorization
+Upstream OIDC callback. Validates state cookie and atomically claims the
+one-time flow for processing, exchanges the upstream code, validates the
+upstream ID token/nonce, filters claims by scope and configured `extra_claims`,
+revalidates configuration versions, stores a one-time platform authorization
 code and redirects back to the downstream `redirect_uri` with `code` and
-`state`.
+`state`. Responses carry `Cache-Control: no-store`, `Pragma: no-cache` and
+`Referrer-Policy: no-referrer`.
 
 ### POST /auth-center/oauth2/token
 
@@ -7528,9 +7558,11 @@ Exchange a platform authorization code. Accepts form
 `grant_type=authorization_code`, `code`, `redirect_uri`, `code_verifier` and
 client credentials either via HTTP Basic or `client_id`/`client_secret` form
 fields. Validates the derived client credentials, exact redirect URI, S256 PKCE
-and atomically consumes the code once; returns `access_token`, `token_type`,
-`expires_in` and an ES256 `id_token` with platform `iss`/`aud`/`exp` and the
-binding's filtered claims.
+and atomically consumes the code once after revalidating the recorded
+configuration versions; returns `access_token`, `token_type`, `expires_in` and
+an ES256 `id_token` with platform `iss`/`aud`/`exp` and the binding's filtered
+claims. Responses carry `Cache-Control: no-store`, `Pragma: no-cache` and
+`Referrer-Policy: no-referrer`.
 
 ### GET /auth-center/oauth2/jwks
 

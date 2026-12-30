@@ -48,6 +48,7 @@ fn parse_center_socket(raw: &str) -> Result<SocketAddr, String> {
 }
 
 const FLOW_CLEANUP_INTERVAL: StdDuration = StdDuration::from_secs(60);
+const LISTENER_RETRY_INTERVAL: StdDuration = StdDuration::from_secs(15);
 
 struct RunningCenter {
     addr: SocketAddr,
@@ -110,8 +111,13 @@ impl AuthCenterRuntime {
                     let _ = shutdown_rx.await;
                 })
                 .await;
-            if let Err(err) = result {
-                tracing::error!(error = %err, "unified authentication platform portal error");
+            match result {
+                Ok(()) => tracing::warn!(
+                    "unified authentication platform listener task exited"
+                ),
+                Err(err) => {
+                    tracing::error!(error = %err, "unified authentication platform portal error")
+                },
             }
         });
         let cleanup_db = state.db.clone();
@@ -144,6 +150,63 @@ impl AuthCenterRuntime {
             cleanup_task,
         });
         Ok(true)
+    }
+
+    /// Whether the listener task is currently alive.
+    pub async fn is_running(&self) -> bool {
+        let guard = self.inner.lock().await;
+        guard
+            .as_ref()
+            .is_some_and(|running| !running.task.is_finished())
+    }
+
+    /// Spawns a background supervisor that retries binding and restarts the
+    /// listener if its task exits unexpectedly. Retries are rate-limited by a
+    /// fixed interval and repeated identical bind errors are logged once.
+    pub fn spawn_supervisor(
+        &self,
+        state: AppState,
+    ) -> tokio::task::JoinHandle<()> {
+        self.spawn_supervisor_with_interval(state, LISTENER_RETRY_INTERVAL)
+    }
+
+    fn spawn_supervisor_with_interval(
+        &self,
+        state: AppState,
+        interval: StdDuration,
+    ) -> tokio::task::JoinHandle<()> {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(
+                tokio::time::MissedTickBehavior::Skip,
+            );
+            ticker.tick().await;
+            let mut last_error: Option<String> = None;
+            loop {
+                ticker.tick().await;
+                match runtime.ensure_started(&state).await {
+                    Ok(true) => {
+                        tracing::warn!(
+                            "unified authentication platform listener started by supervisor"
+                        );
+                        last_error = None;
+                    },
+                    Ok(false) => {
+                        last_error = None;
+                    },
+                    Err(message) => {
+                        if last_error.as_deref() != Some(message.as_str()) {
+                            tracing::warn!(
+                                error = %message,
+                                "unified authentication platform listener unavailable; supervisor will retry"
+                            );
+                            last_error = Some(message);
+                        }
+                    },
+                }
+            }
+        })
     }
 
     /// Stops the listener and releases its port, if it is running.
@@ -339,5 +402,67 @@ mod tests {
         assert!(parse_center_socket("0.0.0.0:9082").is_err());
         assert!(parse_center_socket("192.168.1.5:9082").is_err());
         assert!(parse_center_socket("not-a-socket").is_err());
+    }
+
+    #[tokio::test]
+    async fn supervisor_recovers_listener_after_bind_failure_and_task_exit() {
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = blocker.local_addr().unwrap();
+        let previous = std::env::var_os("PINGWAF_AUTH_CENTER_ADDR");
+        std::env::set_var("PINGWAF_AUTH_CENTER_ADDR", addr.to_string());
+        let state = AppState::new(
+            sea_orm::DatabaseConnection::Disconnected,
+            crate::config::ServerConfig::default(),
+            crate::grpc::AgentRegistry::new(),
+        );
+        let runtime = AuthCenterRuntime::default();
+        assert!(runtime.ensure_started(&state).await.is_err());
+        assert!(!runtime.is_running().await);
+        let supervisor = runtime.spawn_supervisor_with_interval(
+            state.clone(),
+            StdDuration::from_millis(20),
+        );
+        drop(blocker);
+        let mut started = false;
+        for _ in 0..50 {
+            if runtime.is_running().await {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(20)).await;
+        }
+        assert!(
+            started,
+            "supervisor should bind the listener after the port frees"
+        );
+        {
+            let mut guard = runtime.inner.lock().await;
+            if let Some(running) = guard.as_mut() {
+                running.task.abort();
+            }
+        }
+        let mut restarted = false;
+        for _ in 0..50 {
+            {
+                let guard = runtime.inner.lock().await;
+                if let Some(running) = guard.as_ref() {
+                    if !running.task.is_finished() {
+                        restarted = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(StdDuration::from_millis(20)).await;
+        }
+        assert!(
+            restarted,
+            "supervisor should restart an exited listener task"
+        );
+        supervisor.abort();
+        runtime.stop().await;
+        match previous {
+            Some(value) => std::env::set_var("PINGWAF_AUTH_CENTER_ADDR", value),
+            None => std::env::remove_var("PINGWAF_AUTH_CENTER_ADDR"),
+        }
     }
 }

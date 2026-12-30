@@ -28,6 +28,8 @@ pub mod auth_center_settings {
         pub jwk_x: String,
         pub jwk_y: String,
         pub kid: String,
+        /// Monotonic configuration version bumped on every settings change.
+        pub config_version: i64,
         pub updated_at: DateTimeUtc,
     }
 
@@ -69,6 +71,8 @@ pub mod auth_providers {
         pub enabled: bool,
         #[sea_orm(column_type = "JsonBinary")]
         pub config: Json,
+        /// Monotonic configuration version bumped on every provider update.
+        pub config_version: i64,
         pub created_at: DateTimeUtc,
         pub updated_at: DateTimeUtc,
     }
@@ -98,6 +102,8 @@ pub mod auth_provider_bindings {
         pub enabled: bool,
         #[sea_orm(column_type = "JsonBinary")]
         pub config: Json,
+        /// Monotonic configuration version bumped on every binding update.
+        pub config_version: i64,
         pub created_at: DateTimeUtc,
         pub updated_at: DateTimeUtc,
     }
@@ -148,6 +154,12 @@ pub mod auth_center_flows {
         #[sea_orm(primary_key, auto_increment = false)]
         pub state_hash: String,
         pub binding_id: Uuid,
+        /// Configuration versions captured when the flow was created.
+        pub settings_version: i64,
+        pub provider_version: i64,
+        pub binding_version: i64,
+        /// Set when a callback claims the flow so it is processing exactly once.
+        pub processing_at: Option<DateTimeUtc>,
         pub nonce: String,
         pub pkce_verifier: String,
         pub redirect_uri: String,
@@ -200,6 +212,10 @@ pub mod auth_center_codes {
         #[sea_orm(primary_key, auto_increment = false)]
         pub code_hash: String,
         pub binding_id: Uuid,
+        /// Configuration versions captured when the code was issued.
+        pub settings_version: i64,
+        pub provider_version: i64,
+        pub binding_version: i64,
         pub client_id: String,
         pub redirect_uri: String,
         pub nonce: String,

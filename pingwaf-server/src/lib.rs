@@ -382,9 +382,11 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
     {
         tracing::error!(
             %message,
-            "unified authentication platform listener could not start"
+            "unified authentication platform listener could not start; supervisor will retry"
         );
     }
+    let _auth_center_supervisor =
+        state.auth_center_runtime.spawn_supervisor(state.clone());
 
     // ── 7. HTTP (Axum) ───────────────────────────────────────────────────────
     let http_listener = TcpListener::bind(http_addr).await.map_err(|err| {

@@ -621,6 +621,7 @@ async fn upsert_builtin_provider<C: ConnectionTrait>(
         let mut active: oidc_provider::ActiveModel = row.into();
         active.name = Set(BUILTIN_PROVIDER_NAME.to_string());
         active.enabled = Set(settings.enabled && !issuer.is_empty());
+        active.allow_private_network = Set(false);
         active.issuer = Set(issuer);
         active.client_id = Set(PORTAL_CLIENT_ID.to_string());
         active.client_secret = Set(String::new());
@@ -632,6 +633,7 @@ async fn upsert_builtin_provider<C: ConnectionTrait>(
             id: Set(*BUILTIN_PROVIDER_ID),
             name: Set(BUILTIN_PROVIDER_NAME.to_string()),
             enabled: Set(settings.enabled && !issuer.is_empty()),
+            allow_private_network: Set(false),
             issuer: Set(issuer),
             client_id: Set(PORTAL_CLIENT_ID.to_string()),
             client_secret: Set(String::new()),
@@ -892,7 +894,9 @@ mod tests {
         db.execute_unprepared(
             "CREATE TEMP TABLE oidc_providers (
                 id uuid PRIMARY KEY, name text NOT NULL,
-                enabled boolean NOT NULL, issuer text NOT NULL,
+                enabled boolean NOT NULL,
+                allow_private_network boolean NOT NULL DEFAULT false,
+                issuer text NOT NULL,
                 client_id text NOT NULL, client_secret text NOT NULL,
                 scopes jsonb NOT NULL, created_at timestamptz NOT NULL,
                 updated_at timestamptz NOT NULL

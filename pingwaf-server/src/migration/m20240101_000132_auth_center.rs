@@ -23,6 +23,7 @@ impl MigrationTrait for Migration {
                    jwk_x text NOT NULL DEFAULT '',
                    jwk_y text NOT NULL DEFAULT '',
                    kid text NOT NULL DEFAULT '',
+                   config_version bigint NOT NULL DEFAULT 1,
                    updated_at timestamptz NOT NULL
                )"#,
         )
@@ -40,6 +41,7 @@ impl MigrationTrait for Migration {
                    kind text NOT NULL,
                    enabled boolean NOT NULL DEFAULT true,
                    config jsonb NOT NULL DEFAULT '{}'::jsonb,
+                   config_version bigint NOT NULL DEFAULT 1,
                    created_at timestamptz NOT NULL,
                    updated_at timestamptz NOT NULL
                )"#,
@@ -60,6 +62,7 @@ impl MigrationTrait for Migration {
                    consumer_id uuid REFERENCES sites(id) ON DELETE CASCADE,
                    enabled boolean NOT NULL DEFAULT false,
                    config jsonb NOT NULL DEFAULT '{}'::jsonb,
+                   config_version bigint NOT NULL DEFAULT 1,
                    created_at timestamptz NOT NULL,
                    updated_at timestamptz NOT NULL,
                    CONSTRAINT auth_provider_bindings_consumer_shape CHECK (
@@ -111,6 +114,10 @@ impl MigrationTrait for Migration {
                    state_hash text PRIMARY KEY,
                    binding_id uuid NOT NULL REFERENCES
                        auth_provider_bindings(id) ON DELETE CASCADE,
+                   settings_version bigint NOT NULL DEFAULT 1,
+                   provider_version bigint NOT NULL DEFAULT 1,
+                   binding_version bigint NOT NULL DEFAULT 1,
+                   processing_at timestamptz,
                    nonce text NOT NULL DEFAULT '',
                    pkce_verifier text NOT NULL DEFAULT '',
                    redirect_uri text NOT NULL DEFAULT '',
@@ -131,12 +138,20 @@ impl MigrationTrait for Migration {
              ON auth_center_flows (expires_at)",
         )
         .await?;
+        conn.execute_unprepared(
+            "CREATE INDEX auth_center_flows_binding_idx
+             ON auth_center_flows (binding_id)",
+        )
+        .await?;
 
         conn.execute_unprepared(
             r#"CREATE TABLE auth_center_codes (
                    code_hash text PRIMARY KEY,
                    binding_id uuid NOT NULL REFERENCES
                        auth_provider_bindings(id) ON DELETE CASCADE,
+                   settings_version bigint NOT NULL DEFAULT 1,
+                   provider_version bigint NOT NULL DEFAULT 1,
+                   binding_version bigint NOT NULL DEFAULT 1,
                    client_id text NOT NULL,
                    redirect_uri text NOT NULL,
                    nonce text NOT NULL DEFAULT '',
@@ -151,6 +166,11 @@ impl MigrationTrait for Migration {
         conn.execute_unprepared(
             "CREATE INDEX auth_center_codes_expires_idx
              ON auth_center_codes (expires_at)",
+        )
+        .await?;
+        conn.execute_unprepared(
+            "CREATE INDEX auth_center_codes_binding_idx
+             ON auth_center_codes (binding_id)",
         )
         .await?;
         Ok(())

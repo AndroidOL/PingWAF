@@ -159,7 +159,8 @@ impl Resolve for GuardedResolver {
 }
 
 /// Builds a no-redirect HTTP client whose DNS lookups are validated and pinned
-/// at connection time.
+/// at connection time. Environment proxies are disabled: a proxy resolves the
+/// destination itself, which would bypass the connection-time IP policy.
 pub fn build_http_client(
     allow_private: bool,
     timeout: Duration,
@@ -168,6 +169,7 @@ pub fn build_http_client(
     reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .dns_resolver(resolver)
         .build()
         .map_err(|_| "could not build HTTP client".to_string())
@@ -203,5 +205,99 @@ mod tests {
         assert!(resolve_host("localhost", 80, false).await.is_err());
         let addrs = resolve_host("localhost", 80, true).await.unwrap();
         assert!(addrs.iter().all(|addr| addr.ip().is_loopback()));
+    }
+
+    #[tokio::test]
+    async fn http_client_ignores_system_proxy_environment() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_http_server(
+            body: &'static str,
+            hits: Arc<AtomicUsize>,
+        ) -> std::net::SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            });
+            addr
+        }
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let target_addr =
+            spawn_http_server("direct", target_hits.clone()).await;
+        let proxy_addr = spawn_http_server("proxied", proxy_hits.clone()).await;
+        let proxy_url = format!("http://{proxy_addr}");
+
+        let env_keys = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ];
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = env_keys
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
+        for key in env_keys {
+            std::env::remove_var(key);
+        }
+        for key in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            std::env::set_var(key, &proxy_url);
+        }
+        let control = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let guarded = build_http_client(true, Duration::from_secs(5)).unwrap();
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+
+        let url = format!("http://{target_addr}/probe");
+        let response = control.get(&url).send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "proxied");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        let response = guarded.get(&url).send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "direct");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            1,
+            "guarded client must not use system proxy"
+        );
     }
 }

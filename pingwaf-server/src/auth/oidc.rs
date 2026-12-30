@@ -28,7 +28,7 @@ pub struct Discovery {
 
 /// The provider settings needed by the OIDC client, independent of which
 /// table the provider was loaded from (console or site authentication).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OidcClientConfig {
     pub issuer: String,
     pub client_id: String,
@@ -37,6 +37,18 @@ pub struct OidcClientConfig {
     /// Allows DNS answers in private/loopback ranges while still rejecting
     /// link-local/metadata and special addresses at connection time.
     pub allow_private_network: bool,
+}
+
+impl std::fmt::Debug for OidcClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcClientConfig")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("allow_private_network", &self.allow_private_network)
+            .finish()
+    }
 }
 
 impl From<&console_oidc_provider::Model> for OidcClientConfig {
@@ -535,6 +547,16 @@ mod token_tests {
             "nonce-1"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn client_config_debug_redacts_client_secret() {
+        let mut provider = provider();
+        provider.client_secret = "very-secret-value".to_string();
+        let config = OidcClientConfig::from(&provider);
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("very-secret-value"));
     }
 
     #[test]

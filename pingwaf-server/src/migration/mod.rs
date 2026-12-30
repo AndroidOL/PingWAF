@@ -144,6 +144,7 @@ mod m20240101_000129_login_history_method;
 mod m20240101_000130_agent_blocked_ip_source;
 mod m20240101_000131_control_plane_cert_purpose;
 mod m20240101_000132_auth_center;
+mod m20240101_000133_oidc_provider_private_network;
 
 use sea_orm_migration::prelude::*;
 
@@ -298,6 +299,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20240101_000130_agent_blocked_ip_source::Migration),
             Box::new(m20240101_000131_control_plane_cert_purpose::Migration),
             Box::new(m20240101_000132_auth_center::Migration),
+            Box::new(m20240101_000133_oidc_provider_private_network::Migration),
         ]
     }
 }
@@ -309,7 +311,7 @@ mod tests {
     #[test]
     fn migrations_are_ordered_and_unique() {
         let migrations = Migrator::migrations();
-        assert_eq!(migrations.len(), 132);
+        assert_eq!(migrations.len(), 133);
         let names: Vec<String> =
             migrations.iter().map(|m| m.name().to_owned()).collect();
         let mut sorted = names.clone();

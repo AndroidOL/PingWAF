@@ -777,6 +777,7 @@ async fn unified_auth_end_to_end_and_negative_security_cases() {
         "/oidc/providers",
         Some(json!({
             "name": format!("E2E Stub {short}"),
+            "allow_private_network": true,
             "issuer": stub1,
             "client_id": "ext-client",
             "client_secret": "ext-secret",

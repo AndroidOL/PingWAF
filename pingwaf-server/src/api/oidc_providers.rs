@@ -49,6 +49,8 @@ pub struct ProviderView {
     pub id: Uuid,
     pub name: String,
     pub enabled: bool,
+    /// Explicit opt-in for reaching private-network IdPs from the portal.
+    pub allow_private_network: bool,
     pub issuer: String,
     pub client_id: String,
     /// `"***"` when a secret is stored, `""` when it is not.
@@ -69,6 +71,8 @@ pub struct CreateProviderRequest {
     pub name: String,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub allow_private_network: Option<bool>,
     pub issuer: String,
     pub client_id: String,
     #[serde(default)]
@@ -83,6 +87,8 @@ pub struct UpdateProviderRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub allow_private_network: Option<bool>,
     #[serde(default)]
     pub issuer: Option<String>,
     #[serde(default)]
@@ -145,6 +151,7 @@ fn view_of(
         id: row.id,
         name: row.name.clone(),
         enabled: row.enabled,
+        allow_private_network: row.allow_private_network,
         issuer: row.issuer.clone(),
         client_id: row.client_id.clone(),
         client_secret: mask_secret(&row.client_secret),
@@ -208,6 +215,9 @@ async fn create(
         id: Set(Uuid::new_v4()),
         name: Set(name),
         enabled: Set(payload.enabled.unwrap_or(true)),
+        allow_private_network: Set(payload
+            .allow_private_network
+            .unwrap_or(false)),
         issuer: Set(issuer),
         client_id: Set(client_id),
         client_secret: Set(client_secret),
@@ -322,11 +332,15 @@ async fn update(
     let issuer_changed =
         issuer.trim_end_matches('/') != row.issuer.trim_end_matches('/');
 
+    let allow_private_network = payload
+        .allow_private_network
+        .unwrap_or(row.allow_private_network);
     let mut active: oidc_provider::ActiveModel = row.into();
     active.name = Set(name);
     if let Some(enabled) = payload.enabled {
         active.enabled = Set(enabled);
     }
+    active.allow_private_network = Set(allow_private_network);
     active.issuer = Set(issuer);
     active.client_id = Set(client_id);
     active.client_secret = Set(client_secret);

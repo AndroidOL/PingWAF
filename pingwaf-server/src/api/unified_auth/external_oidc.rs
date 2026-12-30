@@ -70,6 +70,18 @@ fn is_loopback_http_url(raw: &str) -> bool {
         .is_some_and(|host| is_loopback_host(&host))
 }
 
+fn external_provider_client_config(
+    provider: &oidc_provider::Model,
+) -> OidcClientConfig {
+    OidcClientConfig {
+        issuer: provider.issuer.clone(),
+        client_id: provider.client_id.clone(),
+        client_secret: provider.client_secret.clone(),
+        allow_insecure_http: is_loopback_http_url(&provider.issuer),
+        allow_private_network: provider.allow_private_network,
+    }
+}
+
 pub(super) async fn load_external_provider(
     state: &AppState,
     settings: &PortalSettings,
@@ -114,13 +126,7 @@ pub(super) async fn external_oidc_start(
             );
         },
     };
-    let config = OidcClientConfig {
-        issuer: provider.issuer.clone(),
-        client_id: provider.client_id.clone(),
-        client_secret: provider.client_secret.clone(),
-        allow_insecure_http: is_loopback_http_url(&provider.issuer),
-        allow_private_network: true,
-    };
+    let config = external_provider_client_config(&provider);
     let discovery = match oidc::discover_config(&config).await {
         Ok(discovery) => discovery,
         Err(err) => {
@@ -343,13 +349,7 @@ async fn external_oidc_callback_inner(
             );
         },
     };
-    let config = OidcClientConfig {
-        issuer: provider.issuer.clone(),
-        client_id: provider.client_id.clone(),
-        client_secret: provider.client_secret.clone(),
-        allow_insecure_http: is_loopback_http_url(&provider.issuer),
-        allow_private_network: true,
-    };
+    let config = external_provider_client_config(&provider);
     let discovery = match oidc::discover_config(&config).await {
         Ok(discovery) => discovery,
         Err(_) => {
@@ -382,7 +382,9 @@ async fn external_oidc_callback_inner(
     let Some(id_token) = tokens.get("id_token").and_then(Value::as_str) else {
         return text_response(StatusCode::BAD_GATEWAY, "No ID token returned");
     };
-    let jwks = match oidc::fetch_jwks(&discovery, true).await {
+    let jwks = match oidc::fetch_jwks(&discovery, config.allow_private_network)
+        .await
+    {
         Ok(jwks) => jwks,
         Err(_) => {
             return text_response(StatusCode::BAD_GATEWAY, "JWKS fetch failed")
@@ -460,6 +462,29 @@ async fn external_oidc_callback_inner(
 mod tests {
     use super::*;
     use crate::auth::oidc;
+
+    #[test]
+    fn external_provider_config_uses_explicit_private_network_opt_in() {
+        let mut provider = oidc_provider::Model {
+            id: Uuid::new_v4(),
+            name: "external".to_string(),
+            enabled: true,
+            allow_private_network: false,
+            issuer: "https://idp.example.com".to_string(),
+            client_id: "client".to_string(),
+            client_secret: "secret".to_string(),
+            scopes: serde_json::json!(["openid"]),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        assert!(
+            !external_provider_client_config(&provider).allow_private_network
+        );
+        provider.allow_private_network = true;
+        assert!(
+            external_provider_client_config(&provider).allow_private_network
+        );
+    }
 
     #[test]
     fn external_idp_endpoints_require_https_or_loopback_http() {

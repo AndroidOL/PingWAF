@@ -56,10 +56,7 @@ impl OidcPlugin {
         let obj = config
             .as_object()
             .ok_or_else(|| "config must be a JSON object".to_string())?;
-        reject_unknown_keys(
-            obj,
-            &["client_id", "scopes", "auto_provision", "extra_claims"],
-        )?;
+        reject_unknown_keys(obj, &["client_id", "scopes", "extra_claims"])?;
         let client_id = obj
             .get("client_id")
             .and_then(Value::as_str)
@@ -78,12 +75,10 @@ impl OidcPlugin {
                 .collect(),
             Some(value) => normalize_scopes(value)?,
         };
-        let auto_provision = optional_bool(obj, "auto_provision", false)?;
         let extra_claims = normalize_extra_claims(obj.get("extra_claims"))?;
         Ok(json!({
             "client_id": client_id,
             "scopes": scopes,
-            "auto_provision": auto_provision,
             "extra_claims": extra_claims,
         }))
     }
@@ -166,14 +161,6 @@ impl AuthProviderPlugin for OidcPlugin {
                 required: false,
                 secret: false,
                 default: Some(json!(DEFAULT_SCOPES)),
-            },
-            PluginFieldInfo {
-                key: "auto_provision",
-                scope: "binding",
-                input: "boolean",
-                required: false,
-                secret: false,
-                default: Some(json!(false)),
             },
             PluginFieldInfo {
                 key: "extra_claims",
@@ -672,7 +659,6 @@ mod tests {
             .unwrap();
         assert_eq!(config["client_id"], "pingwaf");
         assert_eq!(config["scopes"], json!(["openid", "email", "profile"]));
-        assert_eq!(config["auto_provision"], false);
         assert_eq!(config["extra_claims"], json!([]));
 
         assert!(p

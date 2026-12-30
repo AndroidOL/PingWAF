@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use axum::extract::{Form, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -18,7 +18,7 @@ use chrono::{Duration, Utc};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    Set,
+    QuerySelect, Set, TransactionTrait,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -60,11 +60,22 @@ pub fn oauth_router() -> Router<AppState> {
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
 }
 
+fn apply_no_store_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        HeaderName::from_static("pragma"),
+        HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+}
+
 fn text_response(status: StatusCode, body: &str) -> Response {
     let mut response = (status, body.to_string()).into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_no_store_headers(&mut response);
     response
         .headers_mut()
         .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -77,9 +88,7 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
         Json(json!({ "error": error, "error_description": description })),
     )
         .into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_no_store_headers(&mut response);
     response
 }
 
@@ -844,6 +853,10 @@ async fn authorize(
     let flow = auth_center_flow::ActiveModel {
         state_hash: Set(state_hash.clone()),
         binding_id: Set(client.binding.id),
+        settings_version: Set(settings.config_version),
+        provider_version: Set(client.provider.config_version),
+        binding_version: Set(client.binding.config_version),
+        processing_at: Set(None),
         nonce: Set(query.nonce.clone()),
         pkce_verifier: Set(start.pkce_verifier.unwrap_or_default()),
         redirect_uri: Set(query.redirect_uri.clone()),
@@ -953,17 +966,36 @@ async fn callback_inner(
     if row.expires_at <= Utc::now() {
         return text_response(StatusCode::BAD_REQUEST, "Expired login state");
     }
-    let deleted = auth_center_flow::Entity::delete_by_id(state_hash)
-        .exec(&state.db)
+    let claimed = state
+        .db
+        .execute(sea_orm::Statement::from_sql_and_values(
+            state.db.get_database_backend(),
+            "UPDATE auth_center_flows SET processing_at = now() \
+             WHERE state_hash = $1 AND processing_at IS NULL AND expires_at > now()",
+            [state_hash.clone().into()],
+        ))
         .await;
-    match deleted {
-        Ok(result) if result.rows_affected == 1 => {},
-        _ => {
+    match claimed {
+        Ok(result) if result.rows_affected() == 1 => {},
+        Ok(_) => {
             return text_response(
                 StatusCode::BAD_REQUEST,
                 "Login state already used",
             );
         },
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform flow claim failed");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error",
+            );
+        },
+    }
+    if row.settings_version != settings.config_version {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "Login state is no longer valid",
+        );
     }
     let binding = match auth_provider_binding::Entity::find_by_id(
         row.binding_id,
@@ -1005,6 +1037,14 @@ async fn callback_inner(
             );
         },
     };
+    if binding.config_version != row.binding_version
+        || provider.config_version != row.provider_version
+    {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "Login state is no longer valid",
+        );
+    }
     let Some(plugin) = plugin_for(&provider.kind) else {
         return text_response(
             StatusCode::BAD_GATEWAY,
@@ -1061,6 +1101,14 @@ async fn callback_inner(
         .await
 }
 
+fn login_state_invalid() -> Response {
+    text_response(StatusCode::BAD_REQUEST, "Login state is no longer valid")
+}
+
+fn internal_error() -> Response {
+    text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+}
+
 async fn finish_login_flow(
     state: &AppState,
     binding: &auth_provider_binding::Model,
@@ -1091,47 +1139,139 @@ async fn finish_login_flow(
     claims.insert("sub".to_string(), Value::String(subject));
     let code_value = match runtime::random_token(32) {
         Ok(value) => value,
-        Err(_) => {
-            return text_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Internal error",
-            );
-        },
+        Err(_) => return internal_error(),
     };
     let code_hash = runtime::sha256_hex(&code_value);
     let now = Utc::now();
+    let txn = match state.db.begin().await {
+        Ok(txn) => txn,
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform code transaction failed");
+            return internal_error();
+        },
+    };
+    // Lock order matches the admin update transactions: settings -> provider
+    // -> binding -> flow, so config changes and code issuance serialize.
+    let current_settings = match auth_center_setting::Entity::find_by_id(1)
+        .lock_exclusive()
+        .one(&txn)
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return login_state_invalid(),
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform settings lock failed");
+            return internal_error();
+        },
+    };
+    if !current_settings.enabled
+        || current_settings.public_url.trim().is_empty()
+    {
+        return login_state_invalid();
+    }
+    let current_provider = match auth_provider::Entity::find_by_id(provider.id)
+        .lock_exclusive()
+        .one(&txn)
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return login_state_invalid(),
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform provider lock failed");
+            return internal_error();
+        },
+    };
+    if !current_provider.enabled {
+        return login_state_invalid();
+    }
+    let current_binding = match auth_provider_binding::Entity::find_by_id(
+        binding.id,
+    )
+    .lock_exclusive()
+    .one(&txn)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return login_state_invalid(),
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform binding lock failed");
+            return internal_error();
+        },
+    };
+    if !current_binding.enabled
+        || current_binding.provider_id != current_provider.id
+    {
+        return login_state_invalid();
+    }
+    let current_flow = match auth_center_flow::Entity::find_by_id(
+        flow.state_hash.clone(),
+    )
+    .lock_exclusive()
+    .one(&txn)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return login_state_invalid(),
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform flow lock failed");
+            return internal_error();
+        },
+    };
+    if current_flow.processing_at.is_none()
+        || current_flow.expires_at <= now
+        || current_flow.binding_id != current_binding.id
+        || current_flow.settings_version != current_settings.config_version
+        || current_flow.provider_version != current_provider.config_version
+        || current_flow.binding_version != current_binding.config_version
+    {
+        return login_state_invalid();
+    }
+    if let Err(err) =
+        auth_center_flow::Entity::delete_by_id(current_flow.state_hash.clone())
+            .exec(&txn)
+            .await
+    {
+        tracing::error!(error = %err, "unified authentication platform flow delete failed");
+        return internal_error();
+    }
     let inserted = auth_center_code::ActiveModel {
         code_hash: Set(code_hash),
-        binding_id: Set(binding.id),
-        client_id: Set(flow.client_id.clone()),
-        redirect_uri: Set(flow.redirect_uri.clone()),
-        nonce: Set(flow.nonce.clone()),
-        code_challenge: Set(flow.code_challenge.clone()),
+        binding_id: Set(current_binding.id),
+        settings_version: Set(current_flow.settings_version),
+        provider_version: Set(current_flow.provider_version),
+        binding_version: Set(current_flow.binding_version),
+        client_id: Set(current_flow.client_id.clone()),
+        redirect_uri: Set(current_flow.redirect_uri.clone()),
+        nonce: Set(current_flow.nonce.clone()),
+        code_challenge: Set(current_flow.code_challenge.clone()),
         identity_claims: Set(Value::Object(claims)),
         created_at: Set(now),
         expires_at: Set(now + Duration::seconds(CODE_TTL_SECONDS)),
         used_at: Set(None),
     }
-    .insert(&state.db)
+    .insert(&txn)
     .await;
     if let Err(err) = inserted {
         tracing::error!(error = %err, "unified authentication platform code insert failed");
-        return text_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Internal error",
-        );
+        return internal_error();
     }
-    let Ok(mut redirect) = url::Url::parse(&flow.redirect_uri) else {
+    if let Err(err) = txn.commit().await {
+        tracing::error!(error = %err, "unified authentication platform code commit failed");
+        return internal_error();
+    }
+    let Ok(mut redirect) = url::Url::parse(&current_flow.redirect_uri) else {
         return text_response(StatusCode::BAD_REQUEST, "Invalid redirect_uri");
     };
     {
         let mut pairs = redirect.query_pairs_mut();
         pairs.append_pair("code", &code_value);
-        if !flow.downstream_state.is_empty() {
-            pairs.append_pair("state", &flow.downstream_state);
+        if !current_flow.downstream_state.is_empty() {
+            pairs.append_pair("state", &current_flow.downstream_state);
         }
     }
-    Redirect::to(redirect.as_str()).into_response()
+    let mut response = Redirect::to(redirect.as_str()).into_response();
+    apply_no_store_headers(&mut response);
+    response
 }
 
 // ─── Token endpoint ────────────────────────────────────────────────────────
@@ -1150,22 +1290,6 @@ struct TokenForm {
     client_secret: String,
     #[serde(default)]
     code_verifier: String,
-}
-
-async fn consume_code(
-    state: &AppState,
-    code_hash: &str,
-) -> Result<bool, sea_orm::DbErr> {
-    let result = state
-        .db
-        .execute(sea_orm::Statement::from_sql_and_values(
-            state.db.get_database_backend(),
-            "UPDATE auth_center_codes SET used_at = now() \
-             WHERE code_hash = $1 AND used_at IS NULL AND expires_at > now()",
-            [code_hash.into()],
-        ))
-        .await?;
-    Ok(result.rows_affected() == 1)
 }
 
 async fn token(
@@ -1191,34 +1315,84 @@ async fn token(
             (form.client_id.clone(), form.client_secret.clone())
         };
     let code_hash = runtime::sha256_hex(&form.code);
-    let row = match auth_center_code::Entity::find_by_id(code_hash.clone())
-        .one(&state.db)
+    let txn = match state.db.begin().await {
+        Ok(txn) => txn,
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform token transaction failed");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error",
+            );
+        },
+    };
+    let locked_settings = match auth_center_setting::Entity::find_by_id(1)
+        .lock_exclusive()
+        .one(&txn)
         .await
     {
         Ok(Some(row)) => row,
-        _ => {
+        Ok(None) => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "Application authorization is no longer valid",
+            );
+        },
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform token settings lock failed");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error",
+            );
+        },
+    };
+    if !locked_settings.enabled
+        || locked_settings.public_url.trim().is_empty()
+        || locked_settings.config_version != settings.config_version
+    {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "Application authorization is no longer valid",
+        );
+    }
+    let preview_code = match auth_center_code::Entity::find_by_id(
+        code_hash.clone(),
+    )
+    .one(&txn)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
             return oauth_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_grant",
                 "Invalid authorization code",
             );
         },
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform token code lookup failed");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error",
+            );
+        },
     };
-    if row.expires_at <= Utc::now() || row.used_at.is_some() {
+    if preview_code.expires_at <= Utc::now() || preview_code.used_at.is_some() {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
             "Expired authorization code",
         );
     }
-    let binding = match auth_provider_binding::Entity::find_by_id(
-        row.binding_id,
+    let preview_binding = match auth_provider_binding::Entity::find_by_id(
+        preview_code.binding_id,
     )
-    .one(&state.db)
+    .one(&txn)
     .await
     {
-        Ok(Some(binding)) if binding.enabled => binding,
-        Ok(_) => {
+        Ok(Some(binding)) => binding,
+        Ok(None) => {
             return oauth_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_grant",
@@ -1233,12 +1407,15 @@ async fn token(
             );
         },
     };
-    let _provider = match auth_provider::Entity::find_by_id(binding.provider_id)
-        .one(&state.db)
-        .await
+    let provider_row = match auth_provider::Entity::find_by_id(
+        preview_binding.provider_id,
+    )
+    .lock_exclusive()
+    .one(&txn)
+    .await
     {
-        Ok(Some(provider)) if provider.enabled => provider,
-        Ok(_) => {
+        Ok(Some(provider)) => provider,
+        Ok(None) => {
             return oauth_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_grant",
@@ -1246,13 +1423,85 @@ async fn token(
             );
         },
         Err(err) => {
-            tracing::error!(error = %err, "unified authentication platform token provider lookup failed");
+            tracing::error!(error = %err, "unified authentication platform token provider lock failed");
             return text_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal error",
             );
         },
     };
+    let binding = match auth_provider_binding::Entity::find_by_id(
+        preview_binding.id,
+    )
+    .lock_exclusive()
+    .one(&txn)
+    .await
+    {
+        Ok(Some(binding)) => binding,
+        Ok(None) => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "Application authorization is no longer valid",
+            );
+        },
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform token binding lock failed");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error",
+            );
+        },
+    };
+    let row = match auth_center_code::Entity::find_by_id(code_hash.clone())
+        .lock_exclusive()
+        .one(&txn)
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "Invalid authorization code",
+            );
+        },
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform token code lock failed");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal error",
+            );
+        },
+    };
+    if !provider_row.enabled
+        || !binding.enabled
+        || binding.provider_id != provider_row.id
+        || row.binding_id != binding.id
+    {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "Application authorization is no longer valid",
+        );
+    }
+    if row.expires_at <= Utc::now() || row.used_at.is_some() {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "Expired authorization code",
+        );
+    }
+    if row.settings_version != locked_settings.config_version
+        || row.provider_version != provider_row.config_version
+        || row.binding_version != binding.config_version
+    {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "Application authorization is no longer valid",
+        );
+    }
     let expected_client_id = runtime::client_id_for_model(&binding);
     let expected_secret =
         runtime::client_secret_for_binding(&settings.master_secret, binding.id);
@@ -1349,9 +1598,17 @@ async fn token(
             );
         },
     };
-    match consume_code(&state, &code_hash).await {
-        Ok(true) => {},
-        Ok(false) => {
+    let consumed = txn
+        .execute(sea_orm::Statement::from_sql_and_values(
+            state.db.get_database_backend(),
+            "UPDATE auth_center_codes SET used_at = now() \
+             WHERE code_hash = $1 AND used_at IS NULL AND expires_at > now()",
+            [code_hash.into()],
+        ))
+        .await;
+    match consumed {
+        Ok(result) if result.rows_affected() == 1 => {},
+        Ok(_) => {
             return oauth_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_grant",
@@ -1366,6 +1623,13 @@ async fn token(
             );
         },
     }
+    if let Err(err) = txn.commit().await {
+        tracing::error!(error = %err, "unified authentication platform token commit failed");
+        return text_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal error",
+        );
+    }
     let mut response = Json(json!({
         "access_token": access_token,
         "token_type": "Bearer",
@@ -1373,9 +1637,7 @@ async fn token(
         "id_token": id_token
     }))
     .into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_no_store_headers(&mut response);
     response
 }
 

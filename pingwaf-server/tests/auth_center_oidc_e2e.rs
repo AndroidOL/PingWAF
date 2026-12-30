@@ -36,8 +36,8 @@ use pingwaf_server::models::{
     site_ssl, user,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Database, DatabaseConnection, EntityTrait,
-    QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, Database,
+    DatabaseConnection, EntityTrait, QueryFilter, Set,
 };
 use sea_orm_migration::MigratorTrait;
 use serde_json::{json, Value};
@@ -208,6 +208,7 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
             "allow_private_network": true,
             "allow_insecure_http": true,
         })),
+        config_version: Set(1),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -225,9 +226,9 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
         config: Set(json!({
             "client_id": "upstream-client",
             "scopes": ["openid", "email", "profile"],
-            "auto_provision": false,
             "extra_claims": ["groups"],
         })),
+        config_version: Set(1),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -384,6 +385,22 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
         "callback failed: {status} {}",
         String::from_utf8_lossy(&body)
     );
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        headers.get("pragma").and_then(|value| value.to_str().ok()),
+        Some("no-cache")
+    );
+    assert_eq!(
+        headers
+            .get("referrer-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-referrer")
+    );
     let down = url::Url::parse(
         headers
             .get(header::LOCATION)
@@ -502,6 +519,142 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
             ),
         )],
         Some(token_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"], "invalid_grant");
+
+    // A flow started before a provider config change must not issue a code,
+    // and a code issued under an older provider version must not be redeemed.
+    let (_, stale_challenge) = pkce_pair();
+    let (status, headers, _) = request(
+        &app,
+        Method::GET,
+        &format!(
+            "/auth-center/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri={encoded_redirect}&scope=openid%20email%20profile&state=stale-state&nonce=stale-nonce&code_challenge={stale_challenge}&code_challenge_method=S256"
+        ),
+        vec![],
+        None,
+    )
+    .await;
+    assert!(status.is_redirection());
+    let stale_cookie = parse_cookie_header(&headers);
+    let stale_upstream = url::Url::parse(
+        headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap(),
+    )
+    .unwrap();
+    let stale_pairs: HashMap<String, String> =
+        stale_upstream.query_pairs().into_owned().collect();
+    let stale_upstream_state = stale_pairs.get("state").cloned().unwrap();
+    db.execute_unprepared(&format!(
+        "UPDATE auth_providers SET config_version = config_version + 1 WHERE id = '{}'",
+        provider.id
+    ))
+    .await
+    .unwrap();
+    let (status, _, body) = request(
+        &app,
+        Method::GET,
+        &format!(
+            "/auth-center/oauth2/callback?code=upstream-stale&state={stale_upstream_state}"
+        ),
+        vec![("cookie", stale_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&body).contains("no longer valid"));
+
+    let (token_verifier, token_challenge) = pkce_pair();
+    let (status, headers, _) = request(
+        &app,
+        Method::GET,
+        &format!(
+            "/auth-center/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri={encoded_redirect}&scope=openid%20email%20profile&state=stale-token-state&nonce=stale-token-nonce&code_challenge={token_challenge}&code_challenge_method=S256"
+        ),
+        vec![],
+        None,
+    )
+    .await;
+    assert!(status.is_redirection());
+    let token_cookie = parse_cookie_header(&headers);
+    let token_upstream = url::Url::parse(
+        headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap(),
+    )
+    .unwrap();
+    let token_pairs: HashMap<String, String> =
+        token_upstream.query_pairs().into_owned().collect();
+    let token_upstream_state = token_pairs.get("state").cloned().unwrap();
+    let token_upstream_nonce = token_pairs.get("nonce").cloned().unwrap();
+    nonce_by_code
+        .lock()
+        .unwrap()
+        .insert("upstream-token-stale".to_string(), token_upstream_nonce);
+    let (status, headers, body) = request(
+        &app,
+        Method::GET,
+        &format!(
+            "/auth-center/oauth2/callback?code=upstream-token-stale&state={token_upstream_state}"
+        ),
+        vec![("cookie", token_cookie.clone())],
+        None,
+    )
+    .await;
+    assert!(
+        status.is_redirection(),
+        "expected redirect: {status} {}",
+        String::from_utf8_lossy(&body)
+    );
+    let token_down = url::Url::parse(
+        headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap(),
+    )
+    .unwrap();
+    let token_down_pairs: HashMap<String, String> =
+        token_down.query_pairs().into_owned().collect();
+    let stale_token_code = token_down_pairs.get("code").cloned().unwrap();
+    // Replaying the callback after the flow was consumed must fail.
+    let (status, _, _) = request(
+        &app,
+        Method::GET,
+        &format!(
+            "/auth-center/oauth2/callback?code=upstream-token-stale&state={token_upstream_state}"
+        ),
+        vec![("cookie", token_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    db.execute_unprepared(&format!(
+        "UPDATE auth_providers SET config_version = config_version + 1 WHERE id = '{}'",
+        provider.id
+    ))
+    .await
+    .unwrap();
+    let stale_token_body = format!(
+        "grant_type=authorization_code&code={stale_token_code}&redirect_uri={encoded_redirect}&code_verifier={token_verifier}"
+    );
+    let (status, _, body) = request(
+        &app,
+        Method::POST,
+        "/auth-center/oauth2/token",
+        vec![(
+            "authorization",
+            format!(
+                "Basic {}",
+                STANDARD.encode(format!("{client_id}:{client_secret}"))
+            ),
+        )],
+        Some(stale_token_body),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -629,9 +782,9 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
         config: Set(json!({
             "client_id": "upstream-client",
             "scopes": ["openid", "email", "profile"],
-            "auto_provision": false,
             "extra_claims": ["groups"],
         })),
+        config_version: Set(1),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -699,6 +852,10 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
     auth_center_flow::ActiveModel {
         state_hash: Set(format!("flow-site-cascade-{tag}")),
         binding_id: Set(site_binding.id),
+        settings_version: Set(1),
+        provider_version: Set(1),
+        binding_version: Set(1),
+        processing_at: Set(None),
         nonce: Set(String::new()),
         pkce_verifier: Set(String::new()),
         redirect_uri: Set("https://app.example.com/oauth2/callback".to_string()),
@@ -718,6 +875,9 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
     auth_center_code::ActiveModel {
         code_hash: Set(format!("code-site-cascade-{tag}")),
         binding_id: Set(site_binding.id),
+        settings_version: Set(1),
+        provider_version: Set(1),
+        binding_version: Set(1),
         client_id: Set(site_client_id.clone()),
         redirect_uri: Set("https://app.example.com/oauth2/callback".to_string()),
         nonce: Set(String::new()),

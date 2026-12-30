@@ -36,6 +36,7 @@ const NAV_ROUTES: Array<[RegExp, string]> = [
   [/^\/lifecycle/, 'nav.lifecycle'],
   [/^\/admin-auth/, 'nav.adminAuth'],
   [/^\/site-auth/, 'nav.siteAuth'],
+  [/^\/identity-center/, 'nav.identityCenter'],
   [/^\/api-keys/, 'nav.apiKeys'],
   [/^\/account/, 'nav.account'],
   [/^\/settings/, 'nav.settings'],

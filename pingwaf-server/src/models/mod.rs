@@ -17,6 +17,7 @@ pub mod agents;
 pub mod ai;
 pub mod ai_crawl;
 pub mod api_protection;
+pub mod auth_center;
 pub mod bot_protection;
 pub mod cache_settings;
 pub mod certificate_events;
@@ -74,6 +75,14 @@ pub use ai_crawl::{site_ai_bot_policies, site_ai_crawl_settings};
 pub use api_protection::{
     api_protection_settings as api_protection_setting,
     control_plane_access_logs as control_plane_access_log,
+};
+pub use auth_center::{
+    auth_binding_secrets as auth_binding_secret,
+    auth_center_codes as auth_center_code,
+    auth_center_flows as auth_center_flow,
+    auth_center_settings as auth_center_setting,
+    auth_provider_bindings as auth_provider_binding,
+    auth_providers as auth_provider,
 };
 pub use certificates::site_certificates;
 pub use config_backup_targets as config_backup_target;

@@ -7294,3 +7294,122 @@ The control plane's own access log has its own window,
 `access_log_retention_days` on `GET/PUT /settings/api-protection` (default
 `30` days). The scheduled sweep enforces it; an ad-hoc `DELETE /logs/purge`
 without `site_id` trims it with the same `older_than_days` as the site logs.
+
+---
+
+## Identity Center (Phase 1A)
+
+The independent identity center stores shared external providers and
+per-consumer bindings in its own tables; Phase 1A does not read or write the
+legacy `oidc_providers` / `console_oidc_providers` stores. All administration
+routes require the `admin` role. Binding secrets are stored separately, masked
+as `***` when set and `""` when unset, and never returned in clear text.
+Provider plugins are built in: Phase 1A registers the `oidc` plugin.
+
+### GET /auth-center/settings
+
+Return the singleton center settings: `enabled`, `public_url`,
+`master_secret_configured`, `key_configured`, `kid` and `updated_at`. Key
+material is never returned.
+
+### PUT /auth-center/settings
+
+Update `enabled` and/or `public_url`. `public_url` must be an HTTPS origin
+(HTTP is only allowed for localhost/loopback) without a path, credentials,
+query or fragment; enabling requires a non-empty URL. Missing master secret and
+ES256 signing material are generated once and kept stable on later saves.
+
+### GET /auth-center/plugins
+
+List built-in provider plugin metadata (`plugins[]`): `kind`, `display_name`,
+`supports_connection_test`, `fields[]` (provider/binding fields, input hint,
+required, secret, default) and `secret_fields[]`.
+
+### GET /auth-center/providers
+
+List identity providers ordered by name with `usage` counts by consumer kind
+(`console`, `portal`, `site`). Provider `config` contains non-secret settings
+only.
+
+### POST /auth-center/providers
+
+Create a provider. Requires `name` (trimmed, 1-128 characters, unique; the
+reserved unified-auth name is rejected), `kind` (currently `oidc`) and `config`
+validated by the plugin. OIDC config accepts `issuer` (required, https unless
+explicitly allowed), `allow_private_network` (default false) and
+`allow_insecure_http` (default false; requires private-network opt-in); private
+or link-local targets are rejected unless explicitly allowed.
+
+### GET /auth-center/providers/{provider_id}
+
+Return one provider in the list shape. Unknown ids answer `404`; malformed ids
+answer `400`.
+
+### PUT /auth-center/providers/{provider_id}
+
+Update `name`, `enabled` and/or `config`. `kind` cannot be changed. Config is
+revalidated and normalised by the plugin; a duplicate name answers `400`.
+
+### DELETE /auth-center/providers/{provider_id}
+
+Delete a provider. Refused with `409 conflict` while any binding still
+references it. Success returns `{ "deleted": true }`.
+
+### POST /auth-center/providers/{provider_id}/test
+
+Run the plugin connection test against the configured provider (for OIDC:
+discovery plus endpoint/network validation). Returns `{ "ok": true, "kind",
+"details" }` on success; validation/config errors are `400` and upstream
+failures `502 bad_gateway`. Secrets are never included in the response.
+
+### GET /auth-center/bindings
+
+List bindings ordered by consumer kind/creation; supports optional
+`consumer_kind` (`console`/`portal`/`site`) and `consumer_id` query filters.
+Each item includes provider name/kind, consumer target, `enabled`, binding
+`config`, masked `secrets` and timestamps.
+
+### POST /auth-center/bindings
+
+Create a binding for a provider. `consumer_kind=console|portal` requires
+`consumer_id` to be omitted; `consumer_kind=site` requires an existing site id
+and each site may have only one binding. `config` is validated by the provider
+plugin (OIDC: `client_id`, optional `scopes`, optional `auto_provision`).
+`secrets` accepts declared fields such as `client_secret` (max 1024
+characters); unknown fields are rejected. Duplicate provider/consumer targets
+answer `400`; an already-bound site answers `409 conflict`.
+
+### GET /auth-center/bindings/{binding_id}
+
+Return one binding in the list shape with masked secrets.
+
+### PUT /auth-center/bindings/{binding_id}
+
+Update `enabled`, `config` and/or `secrets`; provider and consumer target are
+immutable. Secret round-trip: omitted keeps stored, `"***"` keeps a stored
+secret (refused with `400` when none exists), `""` clears, any other value
+replaces. Config and merged secrets are revalidated by the provider plugin.
+
+### DELETE /auth-center/bindings/{binding_id}
+
+Delete a binding and its secret rows. Success returns `{ "deleted": true }`.
+
+### POST /auth-center/bindings/{binding_id}/test
+
+Validate the binding configuration/secrets and run the provider connection
+test. Returns `{ "ok": true, "kind", "details" }`; upstream failures answer
+`502 bad_gateway` without leaking secrets.
+
+### GET /auth-center/consumers/site/{site_id}/bindings
+
+Return enabled site bindings for the current site as minimal items (`id`,
+`provider_id`, `provider_name`, `provider_kind`). Requires site read access
+(owner or administrator), matching `GET /sites/{site_id}/oidc`.
+
+### GET /auth-center/consumers/console/bindings
+
+Return enabled console bindings as minimal items; administrators only.
+
+### GET /auth-center/consumers/portal/bindings
+
+Return enabled portal bindings as minimal items; administrators only.

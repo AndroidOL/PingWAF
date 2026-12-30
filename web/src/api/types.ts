@@ -3481,3 +3481,107 @@ export interface UpdateUnifiedAuthRequest {
   /** `null` clears the external IdP selection; omitting it keeps the stored one. */
   provider_id?: string | null
 }
+
+/* ── Identity center (Phase 1A) ───────────────────────────────────── */
+
+export type AuthCenterConsumerKind = 'console' | 'portal' | 'site'
+
+export interface AuthCenterPluginField {
+  key: string
+  scope: 'provider' | 'binding'
+  input: 'text' | 'boolean' | 'scopes'
+  required: boolean
+  secret: boolean
+  default?: unknown
+}
+
+export interface AuthCenterPlugin {
+  kind: string
+  display_name: string
+  supports_connection_test: boolean
+  fields: AuthCenterPluginField[]
+  secret_fields: string[]
+}
+
+export interface AuthCenterSettings {
+  enabled: boolean
+  public_url: string
+  master_secret_configured: boolean
+  key_configured: boolean
+  kid: string
+  updated_at: string
+}
+
+export interface UpdateAuthCenterSettingsRequest {
+  enabled?: boolean
+  public_url?: string
+}
+
+export interface AuthCenterProviderUsage {
+  console: number
+  portal: number
+  site: number
+}
+
+export interface AuthCenterProvider {
+  id: string
+  name: string
+  kind: string
+  enabled: boolean
+  config: Record<string, unknown>
+  usage: AuthCenterProviderUsage
+  created_at: string
+  updated_at: string
+}
+
+export interface CreateAuthCenterProviderRequest {
+  name: string
+  kind: string
+  enabled?: boolean
+  config: Record<string, unknown>
+}
+
+export type UpdateAuthCenterProviderRequest =
+  Partial<CreateAuthCenterProviderRequest>
+
+export interface AuthCenterBinding {
+  id: string
+  provider_id: string
+  provider_name: string
+  provider_kind: string
+  consumer_kind: AuthCenterConsumerKind
+  consumer_id: string | null
+  enabled: boolean
+  config: Record<string, unknown>
+  secrets: Record<string, string>
+  created_at: string
+  updated_at: string
+}
+
+export interface CreateAuthCenterBindingRequest {
+  provider_id: string
+  consumer_kind: AuthCenterConsumerKind
+  consumer_id?: string | null
+  enabled?: boolean
+  config: Record<string, unknown>
+  secrets?: Record<string, string>
+}
+
+export interface UpdateAuthCenterBindingRequest {
+  enabled?: boolean
+  config?: Record<string, unknown>
+  secrets?: Record<string, string>
+}
+
+export interface AuthCenterConsumerBinding {
+  id: string
+  provider_id: string
+  provider_name: string
+  provider_kind: string
+}
+
+export interface AuthCenterConnectionTest {
+  ok: boolean
+  kind?: string
+  details?: Record<string, unknown>
+}

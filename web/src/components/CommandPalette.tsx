@@ -15,6 +15,7 @@ import {
   ClockCounterClockwise,
   UserCircle,
   ShieldCheck,
+  Fingerprint,
   Key,
   Gear,
   House,
@@ -54,6 +55,7 @@ const NAV_PAGES: { to: string; labelKey: string; icon: Icon }[] = [
   { to: '/lifecycle', labelKey: 'nav.lifecycle', icon: FlowArrow },
   { to: '/sites', labelKey: 'nav.sites', icon: Globe },
   { to: '/site-auth', labelKey: 'nav.siteAuth', icon: ShieldCheck },
+  { to: '/identity-center', labelKey: 'nav.identityCenter', icon: Fingerprint },
   { to: '/ip-groups', labelKey: 'nav.ipGroups', icon: FunnelSimple },
   { to: '/blocked-ips', labelKey: 'nav.blockedIps', icon: Prohibit },
   { to: '/ssl', labelKey: 'nav.ssl', icon: Lock },
@@ -71,6 +73,7 @@ const ADMIN_ONLY_PATHS = new Set([
   '/config-versions',
   '/admin-auth',
   '/site-auth',
+  '/identity-center',
 ])
 
 const NAV_GROUPS: { key: string; tos: string[] }[] = [
@@ -78,7 +81,7 @@ const NAV_GROUPS: { key: string; tos: string[] }[] = [
   { key: 'nav.group.trafficLogs', tos: ['/traffic', '/logs', '/lifecycle'] },
   {
     key: 'nav.group.securityAssets',
-    tos: ['/sites', '/site-auth', '/ip-groups', '/blocked-ips', '/ssl'],
+    tos: ['/sites', '/site-auth', '/identity-center', '/ip-groups', '/blocked-ips', '/ssl'],
   },
   {
     key: 'nav.group.platform',

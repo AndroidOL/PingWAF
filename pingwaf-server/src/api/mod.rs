@@ -12,6 +12,7 @@ pub mod analytics;
 pub mod api_protection;
 pub mod asn;
 pub mod auth;
+pub mod auth_center;
 pub mod blocked_ips;
 pub mod bot;
 pub mod cache;
@@ -194,6 +195,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(site_basic_auth::routes())
         .merge(site_oidc::routes())
         .merge(oidc_providers::routes())
+        .merge(auth_center::routes())
         .merge(unified_auth::routes())
         .merge(oidc_login::routes())
         .merge(keys::routes())

@@ -12,6 +12,7 @@ pub mod ai;
 pub mod api;
 pub mod asn;
 pub mod auth;
+pub mod auth_center;
 pub mod boot_history;
 pub mod config;
 pub mod config_backup;

@@ -54,6 +54,7 @@ const crumbKeys: Record<string, string> = {
   account: 'pages.account.title',
   'admin-auth': 'pages.adminAuth.title',
   'site-auth': 'pages.siteAuth.title',
+  'identity-center': 'pages.identityCenter.title',
   'api-keys': 'pages.apiKeys.title',
   profile: 'pages.profile.title',
   system: 'system.title',

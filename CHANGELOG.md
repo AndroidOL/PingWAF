@@ -12,6 +12,14 @@ verbatim for reference and attribution, and is not maintained here.
 
 ### Added
 
+- **Identity center Phase 1A foundation.** Adds independent authentication
+  center tables, settings/key material, built-in provider plugin metadata with
+  the OIDC plugin (config validation and connection test), admin APIs and a
+  management page (`Security Assets → Identity center`) for providers,
+  per-consumer bindings and masked secret fields. Legacy site/console/provider
+  stores are not read or modified in this phase; migration and runtime facade
+  work follow in later milestones.
+
 - **OIDC cookie secret generator and validation.** The site OIDC panel can
   generate a random 64-character lowercase hexadecimal cookie secret
   (32 random bytes, 256 bits of entropy) and validates manual input against the

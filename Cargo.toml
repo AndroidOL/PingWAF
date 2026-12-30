@@ -565,6 +565,7 @@ tokio-stream = { version = "0.1", features = ["net"] }
 # The tunnel listener and connector speak TLS through the same rustls the rest
 # of the process already uses; this is the tokio adapter for it.
 tokio-rustls = "0.26.6"
+ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-ring"] }
 # tonic-build 0.14 dropped its prost code generator (`configure()` /
 # `compile_protos()`); that half now lives in `tonic-prost-build`, which must be
 # kept on the same version as `tonic` so the generated stubs match the runtime.

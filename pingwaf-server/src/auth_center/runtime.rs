@@ -1,9 +1,10 @@
 //! Runtime helpers and loopback listener lifecycle for the unified
 //! authentication platform OIDC Provider facade.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration as StdDuration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -49,6 +50,10 @@ fn parse_center_socket(raw: &str) -> Result<SocketAddr, String> {
 
 const FLOW_CLEANUP_INTERVAL: StdDuration = StdDuration::from_secs(60);
 const LISTENER_RETRY_INTERVAL: StdDuration = StdDuration::from_secs(15);
+const MAX_CREDENTIAL_FAILURES: u32 = 5;
+const CREDENTIAL_FAILURE_WINDOW: StdDuration = StdDuration::from_secs(600);
+const CREDENTIAL_LOCK_DURATION: StdDuration = StdDuration::from_secs(300);
+const MAX_CREDENTIAL_ENTRIES: usize = 10_000;
 
 struct RunningCenter {
     addr: SocketAddr,
@@ -57,10 +62,18 @@ struct RunningCenter {
     cleanup_task: tokio::task::JoinHandle<()>,
 }
 
-/// Owns the loopback listener serving the platform OIDC facade.
+#[derive(Clone)]
+struct CredentialFailure {
+    failures: u32,
+    window_started: Instant,
+    locked_until: Option<Instant>,
+}
+
+/// Owns the loopback listener serving the platform OIDC facade and login pages.
 #[derive(Clone, Default)]
 pub struct AuthCenterRuntime {
     inner: Arc<tokio::sync::Mutex<Option<RunningCenter>>>,
+    credential_failures: Arc<Mutex<HashMap<String, CredentialFailure>>>,
 }
 
 /// Deletes expired login flows and authorization codes. Consumed codes remain
@@ -209,6 +222,84 @@ impl AuthCenterRuntime {
         })
     }
 
+    fn credential_key(binding_id: Uuid, username: &str) -> String {
+        format!("{binding_id}:{}", username.trim().to_lowercase())
+    }
+
+    pub fn credential_login_locked(
+        &self,
+        binding_id: Uuid,
+        username: &str,
+    ) -> bool {
+        let key = Self::credential_key(binding_id, username);
+        let now = Instant::now();
+        let map = self
+            .credential_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = map.get(&key) else {
+            return false;
+        };
+        entry.locked_until.is_some_and(|until| until > now)
+    }
+
+    pub fn record_credential_failure(&self, binding_id: Uuid, username: &str) {
+        let key = Self::credential_key(binding_id, username);
+        let now = Instant::now();
+        let mut map = self
+            .credential_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !map.contains_key(&key) && map.len() >= MAX_CREDENTIAL_ENTRIES {
+            map.retain(|_, entry| {
+                entry.locked_until.is_some_and(|until| until > now)
+                    || entry.window_started.elapsed()
+                        < CREDENTIAL_FAILURE_WINDOW
+            });
+        }
+        if !map.contains_key(&key) && map.len() >= MAX_CREDENTIAL_ENTRIES {
+            // Evict the oldest non-locked entry instead of clearing the whole
+            // table: an attacker flooding usernames must not release accounts
+            // that are currently locked out. If every entry is locked, refuse
+            // the new key and keep the existing protection intact.
+            let victim = map
+                .iter()
+                .filter(|(_, entry)| {
+                    !entry.locked_until.is_some_and(|until| until > now)
+                })
+                .min_by_key(|(_, entry)| entry.window_started)
+                .map(|(key, _)| key.clone());
+            let Some(victim) = victim else {
+                return;
+            };
+            map.remove(&victim);
+        }
+        let entry = map.entry(key).or_insert_with(|| CredentialFailure {
+            failures: 0,
+            window_started: now,
+            locked_until: None,
+        });
+        if entry.window_started.elapsed() >= CREDENTIAL_FAILURE_WINDOW {
+            entry.failures = 0;
+            entry.window_started = now;
+            entry.locked_until = None;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= MAX_CREDENTIAL_FAILURES {
+            entry.locked_until = Some(now + CREDENTIAL_LOCK_DURATION);
+            entry.failures = 0;
+        }
+    }
+
+    pub fn clear_credential_failures(&self, binding_id: Uuid, username: &str) {
+        let key = Self::credential_key(binding_id, username);
+        let mut map = self
+            .credential_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&key);
+    }
+
     /// Stops the listener and releases its port, if it is running.
     pub async fn stop(&self) {
         let mut guard = self.inner.lock().await;
@@ -312,6 +403,55 @@ pub fn normalize_subject(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_failures_lock_per_account_and_clear_on_success() {
+        let runtime = AuthCenterRuntime::default();
+        let binding_id = Uuid::new_v4();
+        for _ in 0..4 {
+            runtime.record_credential_failure(binding_id, "alice");
+        }
+        assert!(!runtime.credential_login_locked(binding_id, "alice"));
+        runtime.record_credential_failure(binding_id, "alice");
+        assert!(runtime.credential_login_locked(binding_id, "alice"));
+        assert!(runtime.credential_login_locked(binding_id, "Alice"));
+        assert!(!runtime.credential_login_locked(binding_id, "bob"));
+        assert!(!runtime.credential_login_locked(Uuid::new_v4(), "alice"));
+        runtime.clear_credential_failures(binding_id, "alice");
+        assert!(!runtime.credential_login_locked(binding_id, "alice"));
+    }
+
+    #[test]
+    fn credential_failure_capacity_evicts_only_unlocked_entries() {
+        let runtime = AuthCenterRuntime::default();
+        let binding_id = Uuid::new_v4();
+        for _ in 0..5 {
+            runtime.record_credential_failure(binding_id, "locked-user");
+        }
+        assert!(runtime.credential_login_locked(binding_id, "locked-user"));
+        for index in 1..MAX_CREDENTIAL_ENTRIES {
+            runtime.record_credential_failure(
+                binding_id,
+                &format!("user-{index}"),
+            );
+        }
+        runtime.record_credential_failure(binding_id, "attacker-new");
+        assert!(
+            runtime.credential_login_locked(binding_id, "locked-user"),
+            "capacity eviction must preserve locked accounts"
+        );
+        {
+            let map = runtime
+                .credential_failures
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(map.len() <= MAX_CREDENTIAL_ENTRIES);
+        }
+        for _ in 0..4 {
+            runtime.record_credential_failure(binding_id, "attacker-new");
+        }
+        assert!(runtime.credential_login_locked(binding_id, "attacker-new"));
+    }
 
     #[test]
     fn client_ids_round_trip_and_reject_malformed_shapes() {

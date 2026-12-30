@@ -4,6 +4,8 @@
 //! The module provides the plugin contract, consumer bindings, runtime login
 //! flows and the OIDC Provider facade over a shared storage model.
 
+pub mod ldap;
+pub mod oauth2;
 pub mod oidc;
 pub mod runtime;
 pub mod secrets;
@@ -172,18 +174,22 @@ pub trait AuthProviderPlugin: Send + Sync {
 }
 
 static OIDC_PLUGIN: oidc::OidcPlugin = oidc::OidcPlugin;
+static OAUTH2_PLUGIN: oauth2::OAuth2Plugin = oauth2::OAuth2Plugin;
+static LDAP_PLUGIN: ldap::LdapPlugin = ldap::LdapPlugin;
 
 /// Looks up a built-in plugin by its persisted `kind` value.
 pub fn plugin_for(kind: &str) -> Option<&'static dyn AuthProviderPlugin> {
     match kind.trim() {
         "oidc" => Some(&OIDC_PLUGIN),
+        "oauth2" => Some(&OAUTH2_PLUGIN),
+        "ldap" => Some(&LDAP_PLUGIN),
         _ => None,
     }
 }
 
 /// All built-in plugins in a stable order.
 pub fn plugins() -> Vec<&'static dyn AuthProviderPlugin> {
-    vec![&OIDC_PLUGIN]
+    vec![&OIDC_PLUGIN, &OAUTH2_PLUGIN, &LDAP_PLUGIN]
 }
 
 /// Builds the serialisable metadata for one plugin.
@@ -207,11 +213,14 @@ mod tests {
             .into_iter()
             .map(|p| p.kind().to_string())
             .collect();
-        assert_eq!(kinds, vec!["oidc".to_string()]);
+        assert_eq!(
+            kinds,
+            vec!["oidc".to_string(), "oauth2".to_string(), "ldap".to_string()]
+        );
         assert!(plugin_for("oidc").is_some());
         assert!(plugin_for("oidc ").is_some());
-        assert!(plugin_for("oauth2").is_none());
-        assert!(plugin_for("ldap").is_none());
+        assert!(plugin_for("oauth2").is_some());
+        assert!(plugin_for("ldap").is_some());
         assert!(plugin_for("").is_none());
     }
 

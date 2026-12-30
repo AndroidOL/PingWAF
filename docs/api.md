@@ -7361,8 +7361,10 @@ is rejected. Legacy plaintext rows remain readable, while storing or rotating
 secrets without the key is refused (fail closed). Changing or rotating
 `PINGWAF_SECRET_KEY` does not re-encrypt existing rows: previously sealed
 authentication-center values then fail to decrypt until the original key is
-restored, so keep the key backed up and stable. Provider plugins include `oidc`
-(OpenID Connect discovery/ID token). Outbound provider requests validate every
+restored, so keep the key backed up and stable. Provider plugins are built in: `oidc` (OpenID Connect discovery/ID token),
+`oauth2` (authorization code + userinfo with configurable claim names) and
+`ldap` (credential form backed by bind/search against LDAPS or explicit
+`ldap://`/StartTLS). Outbound provider requests validate every
 resolved address at connection time and pin the connection to it, so DNS
 rebinding cannot bypass the network policy. Even when `allow_private_network` is
 enabled, cloud metadata endpoints (including `169.254.169.254`,
@@ -7405,7 +7407,10 @@ provider and issuer, filters claims and issues downstream OIDC tokens. It does
 **not** merge accounts across providers, create local users or grant
 Console/Portal/Site permissions — those remain consumer responsibilities. Do not
 use email as a cross-provider identity key; the same email from two providers
-remains a different `sub`. Settings, providers and bindings each carry a monotonic
+remains a different `sub`. For OAuth2 bindings `subject_claim` must be a stable,
+unique identifier (not email or a display name); a missing subject rejects login
+with no fallback. LDAP uses `subject_attribute` and falls back to the directory
+entry DN when the attribute is absent. Settings, providers and bindings each carry a monotonic
 configuration version. A login flow records the versions captured at authorize
 time and is claimed atomically for processing by a single callback; before
 issuing a code, the callback locks the settings/provider/binding/flow rows in a
@@ -7441,9 +7446,11 @@ per-instance start/stop reconciliation is needed. All instances must share the s
 `PINGWAF_SECRET_KEY` and the same platform signing material (flows and codes
 live in the database, so Callback/Token may land on different instances); when
 multiple instances share a host, give each a distinct `PINGWAF_AUTH_CENTER_ADDR`.
-There is no master-secret rotation endpoint yet; manually rotating the master
-secret changes every derived downstream client secret at once, so all consumers
-must be updated together.
+The per-account LDAP failed-login lock is currently in-process only: it protects
+a single instance and resets on restart, not a cluster-level account lock; a
+shared store is a future design. There is no master-secret rotation endpoint yet; manually
+rotating the master secret changes every derived downstream client secret at
+once, so all consumers must be updated together.
 
 ### GET /auth-center/settings
 
@@ -7522,8 +7529,11 @@ Each item includes provider name/kind, consumer target, `enabled`, binding
 Create a binding for a provider. `consumer_kind=console|portal` requires
 `consumer_id` to be omitted; `consumer_kind=site` requires an existing site id
 and each site may have only one binding. `config` is validated by the provider
-plugin: OIDC accepts `client_id`, optional `scopes` and `extra_claims`. `secrets` accepts declared fields such as `client_secret`
-(max 1024 characters); unknown fields are rejected. Duplicate provider/consumer
+plugin: OIDC accepts `client_id`, optional `scopes` and `extra_claims`; OAuth2
+accepts `client_id`, optional `scopes`, `subject_claim`/`email_claim`/`name_claim`
+and `extra_claims`; LDAP accepts optional `bind_dn`, `scopes` and
+`extra_claims`. `secrets` accepts declared fields such as `client_secret` or
+LDAP `bind_password` (max 1024 characters); unknown fields are rejected. Duplicate provider/consumer
 targets answer `400`; an already-bound site answers `409 conflict`; an enabled
 binding requires an enabled provider (otherwise `400`).
 
@@ -7578,7 +7588,8 @@ The platform's loopback listener (default `127.0.0.1:9082`, configurable with
 `PINGWAF_AUTH_CENTER_ADDR`) publishes the OIDC Provider facade under
 `{public_url}/auth-center`. Downstream clients use one binding's derived
 `client_id` (`binding-{consumer_kind}-{binding_id}`) and derived client secret;
-the upstream provider plugin (OIDC) is hidden behind these endpoints.
+the upstream provider plugins (OIDC, OAuth2, LDAP) are hidden behind these
+endpoints.
 Login state is one-time, cookie-bound and PKCE S256 protected; authorization
 codes are short-lived and consumed atomically. The listener is loopback-only;
 when a reverse proxy fronts it, it must overwrite `X-Real-IP` /
@@ -7628,3 +7639,24 @@ claims. Responses carry `Cache-Control: no-store`, `Pragma: no-cache` and
 
 Return the platform's ES256 signing JWK (`kty`, `crv`, `x`, `y`, `kid`, `alg`,
 `use`). Returns `404` when the platform is disabled.
+
+### GET /auth-center/login
+
+Render the platform credential form for a credential-based provider plugin
+(currently `ldap`). Requires the single-use `flow` query parameter created by
+`GET /auth-center/oauth2/authorize`; the flow is bound to the per-login state
+cookie, and expired/unknown flows or missing/duplicate cookies are refused.
+The page is served with `Cache-Control: no-store`, `Pragma: no-cache`,
+`Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`,
+`X-Content-Type-Options: nosniff` and a restrictive CSP.
+
+### POST /auth-center/login
+
+Submit LDAP credentials for the pending flow (`flow`, `csrf_token`,
+`username`, `password`). Validates same-origin `Origin`, state cookie and CSRF
+token; binds/searches as configured and verifies the user password without
+logging it. Invalid credentials answer `401` with a generic error and leave the
+flow retryable; a successful login claims the flow atomically, revalidates
+configuration versions and the consumer callback configuration, issues a
+one-time authorization code and redirects back to the downstream `redirect_uri`
+with `code` and `state`, clearing the flow cookie.

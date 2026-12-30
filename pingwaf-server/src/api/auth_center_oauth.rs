@@ -28,7 +28,8 @@ use crate::api::rate_limit;
 use crate::api::state::AppState;
 use crate::auth_center::runtime;
 use crate::auth_center::{
-    plugin_for, ExternalIdentity, LoginCallbackContext, StartLoginContext,
+    plugin_for, ExternalIdentity, LoginCallbackContext, LoginMode,
+    StartLoginContext,
 };
 use crate::models::{
     auth_center_code, auth_center_flow, auth_center_setting, auth_provider,
@@ -50,6 +51,7 @@ pub fn oauth_router() -> Router<AppState> {
         .route("/auth-center/oauth2/callback", get(callback))
         .route("/auth-center/oauth2/token", post(token))
         .route("/auth-center/oauth2/jwks", get(jwks))
+        .route("/auth-center/login", get(login_page).post(login_submit))
         .fallback(not_found)
         .layer(axum::middleware::from_fn(rate_limit::portal_rate_limit))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
@@ -789,6 +791,55 @@ async fn authorize(
             "Unsupported identity provider kind",
         );
     };
+    if plugin.login_mode() == LoginMode::CredentialsForm {
+        let flow_token = match runtime::random_token(32) {
+            Ok(value) => value,
+            Err(_) => return internal_error(),
+        };
+        let state_hash = runtime::sha256_hex(&flow_token);
+        let now = Utc::now();
+        let flow = auth_center_flow::ActiveModel {
+            state_hash: Set(state_hash),
+            binding_id: Set(client.binding.id),
+            settings_version: Set(settings.config_version),
+            provider_version: Set(client.provider.config_version),
+            binding_version: Set(client.binding.config_version),
+            processing_at: Set(None),
+            nonce: Set(query.nonce.clone()),
+            pkce_verifier: Set(String::new()),
+            redirect_uri: Set(query.redirect_uri.clone()),
+            client_id: Set(query.client_id.clone()),
+            next: Set(String::new()),
+            link_user_id: Set(None),
+            scope: Set(scopes.join(" ")),
+            code_challenge: Set(query.code_challenge.clone()),
+            upstream_nonce: Set(String::new()),
+            downstream_state: Set(query.state.clone()),
+            created_at: Set(now),
+            expires_at: Set(now + Duration::seconds(FLOW_TTL_SECONDS)),
+        }
+        .insert(&state.db)
+        .await;
+        if let Err(err) = flow {
+            tracing::error!(error = %err, "unified authentication platform flow insert failed");
+            return internal_error();
+        }
+        let cookie_name = state_cookie_name(&flow_token, &settings);
+        let cookie = state_cookie(
+            &settings,
+            &cookie_name,
+            &flow_token,
+            FLOW_TTL_SECONDS,
+        );
+        let login_url = format!(
+            "{}/login?flow={}",
+            runtime::issuer(&settings.public_url),
+            urlencoding::encode(&flow_token)
+        );
+        let mut response = Redirect::to(&login_url).into_response();
+        append_cookie(&mut response, &cookie);
+        return response;
+    }
     let upstream_state = match runtime::random_token(32) {
         Ok(value) => value,
         Err(_) => {
@@ -1290,6 +1341,423 @@ async fn finish_login_flow(
     let mut response = Redirect::to(redirect.as_str()).into_response();
     apply_no_store_headers(&mut response);
     response
+}
+
+// ─── Credential form (LDAP) ────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, Default)]
+struct LoginQuery {
+    #[serde(default)]
+    flow: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct LoginForm {
+    #[serde(default)]
+    flow: String,
+    #[serde(default)]
+    csrf_token: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+}
+
+struct CredentialFlow {
+    plugin: &'static dyn crate::auth_center::AuthProviderPlugin,
+    binding: auth_provider_binding::Model,
+    provider: auth_provider::Model,
+    secrets: BTreeMap<String, String>,
+    normalized: Value,
+    flow: auth_center_flow::Model,
+}
+
+async fn load_credential_flow(
+    state: &AppState,
+    settings: &auth_center_setting::Model,
+    headers: &HeaderMap,
+    flow_token: &str,
+) -> Result<CredentialFlow, Response> {
+    let cookie_name = state_cookie_name(flow_token, settings);
+    let Some(cookie_state) = cookie_value(headers, &cookie_name) else {
+        return Err(text_response(
+            StatusCode::BAD_REQUEST,
+            "Missing login state cookie",
+        ));
+    };
+    if !runtime::constant_time_eq(
+        cookie_state.as_bytes(),
+        flow_token.as_bytes(),
+    ) {
+        return Err(text_response(
+            StatusCode::BAD_REQUEST,
+            "Login state does not match",
+        ));
+    }
+    let state_hash = runtime::sha256_hex(flow_token);
+    let flow = match auth_center_flow::Entity::find_by_id(state_hash)
+        .one(&state.db)
+        .await
+    {
+        Ok(Some(flow)) if flow.expires_at > Utc::now() => flow,
+        Ok(_) => {
+            return Err(text_response(
+                StatusCode::BAD_REQUEST,
+                "Unknown or expired login state",
+            ));
+        },
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform flow lookup failed");
+            return Err(internal_error());
+        },
+    };
+    if flow.processing_at.is_some() {
+        return Err(text_response(
+            StatusCode::BAD_REQUEST,
+            "Login state already used",
+        ));
+    }
+    let binding = match auth_provider_binding::Entity::find_by_id(
+        flow.binding_id,
+    )
+    .one(&state.db)
+    .await
+    {
+        Ok(Some(binding)) if binding.enabled => binding,
+        Ok(_) => {
+            return Err(text_response(
+                StatusCode::FORBIDDEN,
+                "Consumer binding is disabled",
+            ));
+        },
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform binding lookup failed");
+            return Err(internal_error());
+        },
+    };
+    let provider = match auth_provider::Entity::find_by_id(binding.provider_id)
+        .one(&state.db)
+        .await
+    {
+        Ok(Some(provider)) if provider.enabled => provider,
+        Ok(_) => {
+            return Err(text_response(
+                StatusCode::FORBIDDEN,
+                "Identity provider is disabled",
+            ));
+        },
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform provider lookup failed");
+            return Err(internal_error());
+        },
+    };
+    let Some(plugin) = plugin_for(&provider.kind) else {
+        return Err(text_response(
+            StatusCode::BAD_GATEWAY,
+            "Unsupported identity provider kind",
+        ));
+    };
+    if plugin.login_mode() != LoginMode::CredentialsForm {
+        return Err(text_response(
+            StatusCode::BAD_REQUEST,
+            "Identity provider does not use a credential form",
+        ));
+    }
+    if flow.settings_version != settings.config_version
+        || flow.provider_version != provider.config_version
+        || flow.binding_version != binding.config_version
+    {
+        return Err(login_state_invalid());
+    }
+    let secrets = crate::auth_center::secrets::load_binding_secrets(
+        &state.db,
+        binding.id,
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "unified authentication platform secrets lookup failed");
+        internal_error()
+    })?;
+    plugin
+        .validate_provider_config(&provider.config)
+        .map_err(|err| {
+            tracing::error!(error = %err, "unified authentication platform provider config invalid");
+            text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Identity provider misconfigured",
+            )
+        })?;
+    let normalized = plugin
+        .validate_binding_config(&binding.config, &secrets)
+        .map_err(|err| {
+            tracing::error!(error = %err, "unified authentication platform binding config invalid");
+            text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Identity provider misconfigured",
+            )
+        })?;
+    if let Err(response) = validate_consumer_redirect(
+        state,
+        &state.db,
+        &binding,
+        &flow.redirect_uri,
+    )
+    .await
+    {
+        if response.status() == StatusCode::INTERNAL_SERVER_ERROR {
+            return Err(response);
+        }
+        return Err(text_response(
+            StatusCode::BAD_REQUEST,
+            "Consumer redirect_uri is no longer valid",
+        ));
+    }
+    Ok(CredentialFlow {
+        plugin,
+        binding,
+        provider,
+        secrets,
+        normalized,
+        flow,
+    })
+}
+
+fn same_center_origin(
+    headers: &HeaderMap,
+    settings: &auth_center_setting::Model,
+) -> bool {
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let Ok(origin_url) = url::Url::parse(origin.trim()) else {
+        return false;
+    };
+    let Ok(expected) =
+        url::Url::parse(settings.public_url.trim_end_matches('/'))
+    else {
+        return false;
+    };
+    if !origin_url.username().is_empty()
+        || origin_url.password().is_some()
+        || origin_url.query().is_some()
+        || origin_url.fragment().is_some()
+        || (origin_url.path() != "/" && !origin_url.path().is_empty())
+    {
+        return false;
+    }
+    origin_url.origin() == expected.origin()
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn html_response(status: StatusCode, body: String) -> Response {
+    let mut response = body.into_response();
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    apply_no_store_headers(&mut response);
+    response
+        .headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    response
+}
+
+fn render_login_page(
+    provider: &auth_provider::Model,
+    flow_token: &str,
+    error: &str,
+) -> String {
+    let alert = if error.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<div class=\"alert\" role=\"alert\">{}</div>",
+            html_escape(error)
+        )
+    };
+    format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PingWAF Sign in</title>
+<style>body{{font-family:system-ui,sans-serif;background:#f6f7f9;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}}.card{{background:#fff;padding:2rem;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.08);width:min(92vw,380px)}}h1{{margin:0 0 .5rem;font-size:1.5rem}}.muted{{color:#667}}label{{display:block;margin:.8rem 0;font-size:.9rem}}input{{display:block;width:100%;box-sizing:border-box;padding:.55rem;margin-top:.25rem;border:1px solid #ccd;border-radius:6px}}button{{width:100%;padding:.65rem;margin-top:.6rem;border:0;border-radius:6px;background:#f05a28;color:#fff;font-weight:600;cursor:pointer}}.alert{{background:#fee;color:#a00;padding:.6rem;border-radius:6px;margin:.8rem 0}}</style></head>
+<body><main class="card"><h1>Sign in</h1><p class="muted">{}</p>{alert}<form method="post" action="/auth-center/login">
+<input type="hidden" name="flow" value="{flow}">
+<input type="hidden" name="csrf_token" value="{flow}">
+<label>Username<input name="username" type="text" autocomplete="username" required></label>
+<label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+<button type="submit">Sign in</button>
+</form></main></body></html>"#,
+        html_escape(&provider.name),
+        alert = alert,
+        flow = html_escape(flow_token)
+    )
+}
+
+async fn login_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<LoginQuery>,
+) -> Response {
+    let settings = match load_enabled_settings(&state).await {
+        Ok(settings) => settings,
+        Err(response) => return response,
+    };
+    let Some(flow_token) = query
+        .flow
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return text_response(StatusCode::BAD_REQUEST, "Missing login flow");
+    };
+    let loaded =
+        match load_credential_flow(&state, &settings, &headers, flow_token)
+            .await
+        {
+            Ok(loaded) => loaded,
+            Err(response) => return response,
+        };
+    let html = render_login_page(&loaded.provider, flow_token, "");
+    html_response(StatusCode::OK, html)
+}
+
+async fn login_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    let settings = match load_enabled_settings(&state).await {
+        Ok(settings) => settings,
+        Err(response) => return response,
+    };
+    if !same_center_origin(&headers, &settings) {
+        return text_response(StatusCode::FORBIDDEN, "Invalid request origin");
+    }
+    if form.flow.trim().is_empty()
+        || !runtime::constant_time_eq(
+            form.csrf_token.as_bytes(),
+            form.flow.as_bytes(),
+        )
+    {
+        return text_response(StatusCode::FORBIDDEN, "Invalid request");
+    }
+    let flow_token = form.flow.trim();
+    let loaded =
+        match load_credential_flow(&state, &settings, &headers, flow_token)
+            .await
+        {
+            Ok(loaded) => loaded,
+            Err(response) => return response,
+        };
+    let username = form.username.trim();
+    if username.is_empty() || form.password.is_empty() {
+        return html_response(
+            StatusCode::UNAUTHORIZED,
+            render_login_page(
+                &loaded.provider,
+                flow_token,
+                "Invalid username or password",
+            ),
+        );
+    }
+    if state
+        .auth_center_runtime
+        .credential_login_locked(loaded.binding.id, username)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        return html_response(
+            StatusCode::UNAUTHORIZED,
+            render_login_page(
+                &loaded.provider,
+                flow_token,
+                "Invalid username or password",
+            ),
+        );
+    }
+    let identity = match loaded
+        .plugin
+        .authenticate_credentials(
+            &loaded.provider.config,
+            &loaded.normalized,
+            &loaded.secrets,
+            username,
+            &form.password,
+        )
+        .await
+    {
+        Ok(identity) => {
+            state
+                .auth_center_runtime
+                .clear_credential_failures(loaded.binding.id, username);
+            identity
+        },
+        Err(err) => {
+            state
+                .auth_center_runtime
+                .record_credential_failure(loaded.binding.id, username);
+            tracing::warn!(error = %err, "unified authentication platform credential login failed");
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                render_login_page(
+                    &loaded.provider,
+                    flow_token,
+                    "Invalid username or password",
+                ),
+            );
+        },
+    };
+    let state_hash = runtime::sha256_hex(flow_token);
+    let claimed = state
+        .db
+        .execute(sea_orm::Statement::from_sql_and_values(
+            state.db.get_database_backend(),
+            "UPDATE auth_center_flows SET processing_at = now() \
+             WHERE state_hash = $1 AND processing_at IS NULL AND expires_at > now()",
+            [state_hash.into()],
+        ))
+        .await;
+    match claimed {
+        Ok(result) if result.rows_affected() == 1 => {},
+        Ok(_) => {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "Login state already used",
+            );
+        },
+        Err(err) => {
+            tracing::error!(error = %err, "unified authentication platform flow claim failed");
+            return internal_error();
+        },
+    }
+    let response = finish_login_flow(
+        &state,
+        &loaded.binding,
+        &loaded.provider,
+        &loaded.normalized,
+        &loaded.flow,
+        identity,
+    )
+    .await;
+    clear_state_cookie(response, &settings, flow_token)
 }
 
 // ─── Token endpoint ────────────────────────────────────────────────────────

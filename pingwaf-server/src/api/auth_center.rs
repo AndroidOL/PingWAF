@@ -25,15 +25,16 @@ use crate::api::error::ApiError;
 use crate::api::state::AppState;
 use crate::auth::AdminUser;
 use crate::auth_center::secrets::{
-    encryption_configured, is_sealed, open_secret, seal_secret,
+    binding_secret_aad, encryption_configured, is_sealed, open_secret,
+    seal_secret, MASTER_SECRET_AAD, PRIVATE_KEY_AAD,
 };
 use crate::auth_center::settings::{
     ensure_material, normalize_public_url, MaterialInput,
 };
 use crate::auth_center::{plugin_for, plugin_info, plugins, SECRET_MASK};
 use crate::models::{
-    auth_binding_secret, auth_center_flow, auth_center_setting, auth_provider,
-    auth_provider_binding, site,
+    auth_binding_secret, auth_center_code, auth_center_flow,
+    auth_center_setting, auth_provider, auth_provider_binding, site,
 };
 
 const MAX_PROVIDER_NAME_LEN: usize = 128;
@@ -128,7 +129,8 @@ fn default_settings() -> auth_center_setting::Model {
 fn decrypt_settings_row(
     mut row: auth_center_setting::Model,
 ) -> Result<auth_center_setting::Model, ApiError> {
-    row.master_secret = open_secret(&row.master_secret).map_err(|err| {
+    row.master_secret = open_secret(&row.master_secret, MASTER_SECRET_AAD)
+        .map_err(|err| {
         tracing::error!(error = %err, "unified authentication platform master secret decryption failed");
         ApiError::Internal(
             "Unified authentication platform settings could not be decrypted; check PINGWAF_SECRET_KEY"
@@ -136,7 +138,7 @@ fn decrypt_settings_row(
         )
     })?;
     row.private_key_der_b64 =
-        open_secret(&row.private_key_der_b64).map_err(|err| {
+        open_secret(&row.private_key_der_b64, PRIVATE_KEY_AAD).map_err(|err| {
             tracing::error!(error = %err, "unified authentication platform signing key decryption failed");
             ApiError::Internal(
                 "Unified authentication platform settings could not be decrypted; check PINGWAF_SECRET_KEY"
@@ -217,10 +219,12 @@ async fn update_settings(
         || material.jwk_y != current.jwk_y
         || material.kid != current.kid;
     let (stored_master_secret, stored_private_key) = if material_changed {
-        let sealed_master = seal_secret(&material.master_secret)
-            .map_err(ApiError::BadRequest)?;
-        let sealed_key = seal_secret(&material.private_key_der_b64)
-            .map_err(ApiError::BadRequest)?;
+        let sealed_master =
+            seal_secret(&material.master_secret, MASTER_SECRET_AAD)
+                .map_err(ApiError::BadRequest)?;
+        let sealed_key =
+            seal_secret(&material.private_key_der_b64, PRIVATE_KEY_AAD)
+                .map_err(ApiError::BadRequest)?;
         (sealed_master, sealed_key)
     } else if let Some(raw) = raw_existing.as_ref() {
         let master = if raw.master_secret.is_empty()
@@ -229,7 +233,8 @@ async fn update_settings(
         {
             raw.master_secret.clone()
         } else {
-            seal_secret(&raw.master_secret).map_err(ApiError::BadRequest)?
+            seal_secret(&raw.master_secret, MASTER_SECRET_AAD)
+                .map_err(ApiError::BadRequest)?
         };
         let key = if raw.private_key_der_b64.is_empty()
             || is_sealed(&raw.private_key_der_b64)
@@ -237,7 +242,7 @@ async fn update_settings(
         {
             raw.private_key_der_b64.clone()
         } else {
-            seal_secret(&raw.private_key_der_b64)
+            seal_secret(&raw.private_key_der_b64, PRIVATE_KEY_AAD)
                 .map_err(ApiError::BadRequest)?
         };
         (master, key)
@@ -246,34 +251,14 @@ async fn update_settings(
             "unified authentication platform material missing",
         ));
     };
-    let mut started = false;
-    if enabled {
-        started = state
-            .auth_center_runtime
-            .ensure_started(&state)
-            .await
-            .map_err(|message| {
-                ApiError::Internal(format!(
-                    "could not start unified authentication platform: {message}"
-                ))
-            })?;
-    }
     let now = Utc::now();
     // Changing the public origin (or enabling/disabling the platform) makes
-    // every in-flight flow stale: callback/token would use the new origin or
-    // the old browser page would post to a different Origin. Persist the
-    // settings update and flow invalidation in one transaction.
+    // every in-flight flow and issued code stale: callback/token would use the
+    // new origin or the old browser page would post to a different Origin.
+    // Persist the settings update and invalidation in one transaction.
     let settings_changed =
         public_url != current.public_url || enabled != current.enabled;
-    let txn = match state.db.begin().await {
-        Ok(txn) => txn,
-        Err(err) => {
-            if started {
-                state.auth_center_runtime.stop().await;
-            }
-            return Err(err.into());
-        },
-    };
+    let txn = state.db.begin().await?;
     let write_result = async move {
         let row = if let Some(existing) = raw_existing {
             let mut active: auth_center_setting::ActiveModel = existing.into();
@@ -302,23 +287,13 @@ async fn update_settings(
         };
         if settings_changed {
             auth_center_flow::Entity::delete_many().exec(&txn).await?;
+            auth_center_code::Entity::delete_many().exec(&txn).await?;
         }
         txn.commit().await?;
         Ok::<_, sea_orm::DbErr>(row)
     }
     .await;
-    let row = match write_result {
-        Ok(row) => row,
-        Err(err) => {
-            if started {
-                state.auth_center_runtime.stop().await;
-            }
-            return Err(err.into());
-        },
-    };
-    if !enabled {
-        state.auth_center_runtime.stop().await;
-    }
+    let row = write_result?;
     Ok(Json(settings_view(&row)))
 }
 
@@ -533,10 +508,10 @@ async fn show_provider(
     Ok(Json(provider_view(row, usage)))
 }
 
-/// Invalidates unfinished login flows for the given bindings. Changing a
-/// provider/binding (or its secrets) must not let a flow that started under the
-/// previous configuration finish against the new one; consumers simply start a
-/// fresh login.
+/// Invalidates unfinished login flows and already-issued authorization codes
+/// for the given bindings. Changing a provider/binding (or its secrets) must
+/// not let an old flow or code finish with stale configuration/claims;
+/// consumers simply start a fresh login.
 async fn invalidate_flows_for_bindings<C: ConnectionTrait>(
     db: &C,
     binding_ids: &[Uuid],
@@ -544,11 +519,13 @@ async fn invalidate_flows_for_bindings<C: ConnectionTrait>(
     if binding_ids.is_empty() {
         return Ok(());
     }
+    let ids: Vec<Uuid> = binding_ids.to_vec();
     auth_center_flow::Entity::delete_many()
-        .filter(
-            auth_center_flow::Column::BindingId
-                .is_in(binding_ids.iter().copied()),
-        )
+        .filter(auth_center_flow::Column::BindingId.is_in(ids.iter().copied()))
+        .exec(db)
+        .await?;
+    auth_center_code::Entity::delete_many()
+        .filter(auth_center_code::Column::BindingId.is_in(ids.iter().copied()))
         .exec(db)
         .await?;
     Ok(())
@@ -833,7 +810,8 @@ async fn load_binding_secrets(
         .await?;
     let mut secrets = BTreeMap::new();
     for row in rows {
-        let value = open_secret(&row.value).map_err(|err| {
+        let aad = binding_secret_aad(binding_id, &row.field);
+        let value = open_secret(&row.value, &aad).map_err(|err| {
             tracing::error!(error = %err, binding_id = %binding_id, field = %row.field, "unified authentication platform binding secret decryption failed");
             ApiError::Internal(
                 "Stored unified authentication platform secret could not be decrypted; check PINGWAF_SECRET_KEY"
@@ -862,7 +840,8 @@ async fn replace_binding_secrets<C: ConnectionTrait>(
         if value.is_empty() {
             continue;
         }
-        let sealed = seal_secret(value).map_err(ApiError::BadRequest)?;
+        let aad = binding_secret_aad(binding_id, field);
+        let sealed = seal_secret(value, &aad).map_err(ApiError::BadRequest)?;
         auth_binding_secret::ActiveModel {
             binding_id: Set(binding_id),
             field: Set((*field).to_string()),
@@ -1613,6 +1592,13 @@ mod tests {
         ))
         .await
         .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO auth_center_codes (code_hash, binding_id, client_id, redirect_uri, created_at, expires_at) \
+             VALUES ('code-before-binding-update', '{}', 'pingwaf', 'https://app.example.com/cb', now(), now() + interval '2 minutes')",
+            binding.id
+        ))
+        .await
+        .unwrap();
         let Json(kept) = update_binding(
             State(state.clone()),
             admin(),
@@ -1638,6 +1624,15 @@ mod tests {
                 .is_empty(),
             "updating a binding must invalidate its unfinished login flows"
         );
+        assert!(
+            auth_center_code::Entity::find()
+                .filter(auth_center_code::Column::BindingId.eq(binding.id))
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty(),
+            "updating a binding must invalidate its issued authorization codes"
+        );
         let stored = load_binding_secrets(&db, binding.id).await.unwrap();
         assert_eq!(
             stored.get("client_secret").map(String::as_str),
@@ -1647,6 +1642,13 @@ mod tests {
         db.execute_unprepared(&format!(
             "INSERT INTO auth_center_flows (state_hash, binding_id, created_at, expires_at) \
              VALUES ('flow-before-provider-update', '{}', now(), now() + interval '10 minutes')",
+            binding.id
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO auth_center_codes (code_hash, binding_id, client_id, redirect_uri, created_at, expires_at) \
+             VALUES ('code-before-provider-update', '{}', 'pingwaf', 'https://app.example.com/cb', now(), now() + interval '2 minutes')",
             binding.id
         ))
         .await
@@ -1668,6 +1670,15 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "updating a provider must invalidate flows of its bindings"
+        );
+        assert!(
+            auth_center_code::Entity::find()
+                .filter(auth_center_code::Column::BindingId.eq(binding.id))
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty(),
+            "updating a provider must invalidate codes of its bindings"
         );
 
         let blocked_delete = delete_provider(
@@ -1704,6 +1715,13 @@ mod tests {
         ))
         .await
         .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO auth_center_codes (code_hash, binding_id, client_id, redirect_uri, created_at, expires_at) \
+             VALUES ('code-before-settings-url', '{}', 'pingwaf', 'https://app.example.com/cb', now(), now() + interval '2 minutes')",
+            binding.id
+        ))
+        .await
+        .unwrap();
         let Json(url_updated) = update_settings(
             State(state.clone()),
             admin(),
@@ -1724,10 +1742,26 @@ mod tests {
                 .is_empty(),
             "changing public_url must invalidate all unfinished login flows"
         );
+        assert!(
+            auth_center_code::Entity::find()
+                .filter(auth_center_code::Column::BindingId.eq(binding.id))
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty(),
+            "changing public_url must invalidate issued authorization codes"
+        );
 
         db.execute_unprepared(&format!(
             "INSERT INTO auth_center_flows (state_hash, binding_id, created_at, expires_at) \
              VALUES ('flow-before-settings-disable', '{}', now(), now() + interval '10 minutes')",
+            binding.id
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO auth_center_codes (code_hash, binding_id, client_id, redirect_uri, created_at, expires_at) \
+             VALUES ('code-before-settings-disable', '{}', 'pingwaf', 'https://app.example.com/cb', now(), now() + interval '2 minutes')",
             binding.id
         ))
         .await
@@ -1751,6 +1785,15 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "changing platform enabled state must invalidate all unfinished login flows"
+        );
+        assert!(
+            auth_center_code::Entity::find()
+                .filter(auth_center_code::Column::BindingId.eq(binding.id))
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty(),
+            "changing platform enabled state must invalidate issued authorization codes"
         );
 
         std::env::remove_var("PINGWAF_SECRET_KEY");

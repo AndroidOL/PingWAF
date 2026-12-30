@@ -6345,7 +6345,7 @@ recorded — the restore itself still succeeded. The preview (from the upload
 or the `preview` endpoint) reports before/after counts, additions, removals,
 changes, owner mappings and warnings.
 
-A deployment restore requires a complete schema-2 snapshot. Missing tables are rejected, while an explicitly empty table means an empty configuration. Site ownership is restored when the original owner exists, otherwise the requesting administrator is used as the explicit default owner. Uploads claiming an unsupported algorithm, excessive KDF costs, an invalid scope, a wrong password or a mismatched checksum are refused.
+A deployment restore requires a complete schema-2 snapshot. Missing tables are rejected, while an explicitly empty table means an empty configuration. Site ownership is restored when the original owner exists, otherwise the requesting administrator is used as the explicit default owner. Uploads claiming an unsupported algorithm, excessive KDF costs, an invalid scope, a wrong password or a mismatched checksum are refused. The unified authentication platform tables (`auth_center_settings`, `auth_providers`, `auth_provider_bindings`, `auth_binding_secrets`, `auth_center_flows`, `auth_center_codes`) are not part of configuration snapshots or backups in this release and are left untouched by restore; include them in database-level backups.
 
 **Agent capability gating.** A restore is also validated against the current
 fleet before it is applied: every path scope in the snapshot is checked
@@ -7306,11 +7306,26 @@ stores. All administration
 routes require the `admin` role. Binding secrets are stored separately, masked
 as `***` when set and `""` when unset, and never returned in clear text.
 Binding secrets, the platform master secret and the ES256 signing key are sealed
-at rest with `PINGWAF_SECRET_KEY` (AES-256-GCM); legacy plaintext rows remain
-readable, while storing or rotating secrets without the key is refused
-(fail closed). Provider plugins include `oidc` (OpenID Connect discovery/ID token). Outbound provider requests validate every
+at rest with `PINGWAF_SECRET_KEY` (AES-256-GCM); each ciphertext is bound to its
+owning setting field or `(binding_id, field)` through AES-GCM associated data,
+and management input whose plaintext starts with the reserved `enc:v1:` prefix
+is rejected. Legacy plaintext rows remain readable, while storing or rotating
+secrets without the key is refused (fail closed). Changing or rotating
+`PINGWAF_SECRET_KEY` does not re-encrypt existing rows: previously sealed
+authentication-center values then fail to decrypt until the original key is
+restored, so keep the key backed up and stable. Provider plugins include `oidc`
+(OpenID Connect discovery/ID token). Outbound provider requests validate every
 resolved address at connection time and pin the connection to it, so DNS
-rebinding cannot bypass the private/link-local address policy.
+rebinding cannot bypass the network policy. Even when `allow_private_network` is
+enabled, cloud metadata endpoints (including `169.254.169.254`,
+`100.100.100.200`, `192.0.0.192`, `fd00:ec2::254` and their IPv4-mapped forms)
+are always rejected.
+
+The authentication-center tables (`auth_center_settings`, `auth_providers`,
+`auth_provider_bindings`, `auth_binding_secrets`, `auth_center_flows`,
+`auth_center_codes`) are **not** included in configuration versions/snapshots
+or `config-backups` upload/restore in this release; those operations leave them
+untouched. Back them up through PostgreSQL-level backups instead.
 
 #### Scope and boundaries
 
@@ -7330,21 +7345,27 @@ provider and issuer, filters claims and issues downstream OIDC tokens. It does
 Console/Portal/Site permissions — those remain consumer responsibilities. Do not
 use email as a cross-provider identity key; the same email from two providers
 remains a different `sub`. Changing the platform `public_url` or enabled state
-invalidates all unfinished login flows in the same transaction; changing a
-provider, binding or binding secret invalidates the affected bindings'
-unfinished flows. A stale flow can therefore not complete against the new
-configuration; the consumer simply restarts login.
+invalidates all unfinished login flows and issued authorization codes in the
+same transaction; changing a provider, binding or binding secret invalidates the
+affected bindings' unfinished flows and issued authorization codes. A stale flow
+or code can therefore not complete against the old configuration; the consumer
+simply restarts login.
 
 #### Cluster deployment and security notes
 
-Each control-plane instance that receives authentication requests runs its own
-loopback listener; the reverse proxy forwards the public `public_url` to that
-instance's local listener. All instances must share the same database, the same
-`PINGWAF_SECRET_KEY` and the same platform signing material (flows and codes live
-in the database, so Callback/Token may land on different instances). There is
-no master-secret rotation endpoint yet; manually rotating the master secret
-changes every derived downstream client secret at once, so all consumers must
-be updated together.
+Each control-plane instance binds its own loopback listener unconditionally at
+startup, regardless of the current `enabled` setting; while the platform is
+disabled the facade handlers return `404`. The reverse proxy forwards the public
+`public_url` to that instance's local listener. Enabling or disabling the
+platform through any replica takes effect on all replicas immediately because
+every request reads the shared settings row, so no per-instance start/stop
+reconciliation is needed. All instances must share the same database, the same
+`PINGWAF_SECRET_KEY` and the same platform signing material (flows and codes
+live in the database, so Callback/Token may land on different instances); when
+multiple instances share a host, give each a distinct `PINGWAF_AUTH_CENTER_ADDR`.
+There is no master-secret rotation endpoint yet; manually rotating the master
+secret changes every derived downstream client secret at once, so all consumers
+must be updated together.
 
 ### GET /auth-center/settings
 
@@ -7358,8 +7379,8 @@ Update `enabled` and/or `public_url`. `public_url` must be an HTTPS origin
 (HTTP is only allowed for localhost/loopback) without a path, credentials,
 query or fragment; enabling requires a non-empty URL. Missing master secret and
 ES256 signing material are generated once and kept stable on later saves.
-Changing `enabled` or `public_url` invalidates all unfinished login flows in
-the same transaction.
+Changing `enabled` or `public_url` invalidates all unfinished login flows and
+issued authorization codes in the same transaction.
 
 ### GET /auth-center/plugins
 
@@ -7391,8 +7412,8 @@ answer `400`.
 
 Update `name`, `enabled` and/or `config`. `kind` cannot be changed. Config is
 revalidated and normalised by the plugin; a duplicate name answers `400`.
-Updating a provider invalidates all unfinished login flows belonging to its
-bindings.
+Updating a provider invalidates all unfinished login flows and issued
+authorization codes belonging to its bindings.
 
 ### DELETE /auth-center/providers/{provider_id}
 
@@ -7434,12 +7455,14 @@ immutable. Secret round-trip: omitted keeps stored, `"***"` keeps a stored
 secret (refused with `400` when none exists), `""` clears, any other value
 replaces. Config and merged secrets are revalidated by the provider plugin.
 Updating a binding or its secrets invalidates that binding's unfinished login
-flows.
+flows and issued authorization codes. Deleting a site cascades to its site
+binding, stored secrets, unfinished flows and issued codes through the
+database foreign key.
 
 ### DELETE /auth-center/bindings/{binding_id}
 
-Delete a binding, its secret rows and any unfinished login flows. Success
-returns `{ "deleted": true }`.
+Delete a binding, its secret rows, unfinished login flows and issued
+authorization codes. Success returns `{ "deleted": true }`.
 
 ### POST /auth-center/bindings/{binding_id}/test
 

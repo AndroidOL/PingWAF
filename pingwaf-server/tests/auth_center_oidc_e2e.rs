@@ -31,11 +31,13 @@ use pingwaf_server::config::ServerConfig;
 use pingwaf_server::grpc::AgentRegistry;
 use pingwaf_server::migration::Migrator;
 use pingwaf_server::models::{
-    auth_binding_secret, auth_center_setting, auth_provider,
-    auth_provider_binding, site, site_oidc, site_ssl, user,
+    auth_binding_secret, auth_center_code, auth_center_flow,
+    auth_center_setting, auth_provider, auth_provider_binding, site, site_oidc,
+    site_ssl, user,
 };
 use sea_orm::{
-    ActiveModelTrait, Database, DatabaseConnection, EntityTrait, Set,
+    ActiveModelTrait, ColumnTrait, Database, DatabaseConnection, EntityTrait,
+    QueryFilter, Set,
 };
 use sea_orm_migration::MigratorTrait;
 use serde_json::{json, Value};
@@ -691,6 +693,82 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
             "site redirect_uri should be rejected: {rejected}"
         );
     }
+
+    // Deleting a site cascades its binding, stored secrets and short-lived
+    // runtime rows so stale codes cannot be redeemed after the consumer is gone.
+    auth_center_flow::ActiveModel {
+        state_hash: Set(format!("flow-site-cascade-{tag}")),
+        binding_id: Set(site_binding.id),
+        nonce: Set(String::new()),
+        pkce_verifier: Set(String::new()),
+        redirect_uri: Set("https://app.example.com/oauth2/callback".to_string()),
+        client_id: Set(site_client_id.clone()),
+        next: Set(String::new()),
+        link_user_id: Set(None),
+        scope: Set("openid".to_string()),
+        code_challenge: Set(site_challenge.clone()),
+        upstream_nonce: Set(String::new()),
+        downstream_state: Set(String::new()),
+        created_at: Set(now),
+        expires_at: Set(now + chrono::Duration::minutes(5)),
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    auth_center_code::ActiveModel {
+        code_hash: Set(format!("code-site-cascade-{tag}")),
+        binding_id: Set(site_binding.id),
+        client_id: Set(site_client_id.clone()),
+        redirect_uri: Set("https://app.example.com/oauth2/callback".to_string()),
+        nonce: Set(String::new()),
+        code_challenge: Set(site_challenge),
+        identity_claims: Set(json!({})),
+        created_at: Set(now),
+        expires_at: Set(now + chrono::Duration::minutes(2)),
+        used_at: Set(None),
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    site::Entity::delete_by_id(site_row.id)
+        .exec(&db)
+        .await
+        .unwrap();
+    assert!(
+        auth_provider_binding::Entity::find_by_id(site_binding.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .is_none(),
+        "site deletion must remove its authentication binding"
+    );
+    assert!(
+        auth_binding_secret::Entity::find()
+            .filter(auth_binding_secret::Column::BindingId.eq(site_binding.id))
+            .all(&db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "site deletion must remove binding secrets"
+    );
+    assert!(
+        auth_center_flow::Entity::find()
+            .filter(auth_center_flow::Column::BindingId.eq(site_binding.id))
+            .all(&db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "site deletion must remove pending login flows"
+    );
+    assert!(
+        auth_center_code::Entity::find()
+            .filter(auth_center_code::Column::BindingId.eq(site_binding.id))
+            .all(&db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "site deletion must remove issued authorization codes"
+    );
 
     // Missing signing material must fail closed instead of advertising an
     // unusable key/issuer.

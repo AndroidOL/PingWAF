@@ -374,23 +374,16 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
             );
         },
     }
-    match crate::auth_center::runtime::enabled_in_db(&db).await {
-        Ok(true) => {
-            if let Err(message) =
-                state.auth_center_runtime.ensure_started(&state).await
-            {
-                tracing::error!(
-                    %message,
-                    "unified authentication platform is enabled but its listener could not start; \
-                     fix the listener and save the settings again"
-                );
-            }
-        },
-        Ok(false) => {},
-        Err(err) => tracing::warn!(
-            error = %err,
-            "could not read unified authentication platform settings; listener not started"
-        ),
+    // Bind the loopback listener on every control-plane instance regardless
+    // of the current `enabled` setting: disabling the platform is enforced by
+    // the handlers returning 404, while multi-replica deployments need every
+    // instance ready when another replica flips the setting.
+    if let Err(message) = state.auth_center_runtime.ensure_started(&state).await
+    {
+        tracing::error!(
+            %message,
+            "unified authentication platform listener could not start"
+        );
     }
 
     // ── 7. HTTP (Axum) ───────────────────────────────────────────────────────

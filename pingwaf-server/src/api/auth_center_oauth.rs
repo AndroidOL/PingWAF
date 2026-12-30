@@ -28,7 +28,9 @@ use uuid::Uuid;
 use crate::api::rate_limit;
 use crate::api::state::AppState;
 use crate::auth_center::runtime;
-use crate::auth_center::secrets::open_secret;
+use crate::auth_center::secrets::{
+    binding_secret_aad, open_secret, MASTER_SECRET_AAD, PRIVATE_KEY_AAD,
+};
 use crate::auth_center::{
     plugin_for, ExternalIdentity, LoginCallbackContext, StartLoginContext,
 };
@@ -110,7 +112,8 @@ async fn load_enabled_settings(
             "Unified authentication platform is not enabled",
         ));
     }
-    row.master_secret = open_secret(&row.master_secret).map_err(|err| {
+    row.master_secret = open_secret(&row.master_secret, MASTER_SECRET_AAD)
+        .map_err(|err| {
         tracing::error!(error = %err, "unified authentication platform master secret decryption failed");
         text_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -118,7 +121,7 @@ async fn load_enabled_settings(
         )
     })?;
     row.private_key_der_b64 =
-        open_secret(&row.private_key_der_b64).map_err(|err| {
+        open_secret(&row.private_key_der_b64, PRIVATE_KEY_AAD).map_err(|err| {
             tracing::error!(error = %err, "unified authentication platform signing key decryption failed");
             text_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -324,7 +327,8 @@ async fn load_secrets(
         .map_err(|err| format!("binding secrets query failed: {err}"))?;
     let mut secrets = BTreeMap::new();
     for row in rows {
-        let value = open_secret(&row.value).map_err(|err| {
+        let aad = binding_secret_aad(binding_id, &row.field);
+        let value = open_secret(&row.value, &aad).map_err(|err| {
             format!("binding secret '{}' decryption failed: {err}", row.field)
         })?;
         secrets.insert(row.field, value);

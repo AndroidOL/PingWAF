@@ -57,7 +57,7 @@ impl MigrationTrait for Migration {
                        ON DELETE RESTRICT,
                    consumer_kind text NOT NULL CHECK (consumer_kind IN
                        ('console', 'portal', 'site')),
-                   consumer_id uuid,
+                   consumer_id uuid REFERENCES sites(id) ON DELETE CASCADE,
                    enabled boolean NOT NULL DEFAULT false,
                    config jsonb NOT NULL DEFAULT '{}'::jsonb,
                    created_at timestamptz NOT NULL,

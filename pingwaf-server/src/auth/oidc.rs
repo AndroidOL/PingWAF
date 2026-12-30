@@ -46,7 +46,7 @@ impl From<&console_oidc_provider::Model> for OidcClientConfig {
             client_id: provider.client_id.clone(),
             client_secret: provider.client_secret.clone(),
             allow_insecure_http: provider.allow_insecure_http,
-            allow_private_network: true,
+            allow_private_network: provider.allow_private_network,
         }
     }
 }
@@ -219,10 +219,10 @@ pub async fn exchange_code_config(
 }
 /// Fetches the provider JWKS.
 pub async fn jwks(
-    _provider: &console_oidc_provider::Model,
+    provider: &console_oidc_provider::Model,
     discovery: &Discovery,
 ) -> Result<JwkSet, OidcError> {
-    fetch_jwks(discovery, true).await
+    fetch_jwks(discovery, provider.allow_private_network).await
 }
 
 pub async fn fetch_jwks(
@@ -535,5 +535,14 @@ mod token_tests {
             "nonce-1"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn client_config_preserves_provider_private_network_opt_in() {
+        let mut provider = provider();
+        provider.allow_private_network = false;
+        assert!(!OidcClientConfig::from(&provider).allow_private_network);
+        provider.allow_private_network = true;
+        assert!(OidcClientConfig::from(&provider).allow_private_network);
     }
 }

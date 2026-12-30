@@ -50,14 +50,19 @@ fn instance_key() -> Option<UnboundKey> {
 }
 
 /// Seals one string with the instance key: `enc:v1:<base64(nonce||ct||tag)>`.
-fn seal_with(key: &LessSafeKey, rng: &SystemRandom, plain: &str) -> String {
+fn seal_with(
+    key: &LessSafeKey,
+    rng: &SystemRandom,
+    plain: &str,
+    aad: &[u8],
+) -> String {
     let mut nonce_bytes = [0u8; 12];
     rng.fill(&mut nonce_bytes)
         .expect("SystemRandom failure is unrecoverable");
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
     let mut buffer = plain.as_bytes().to_vec();
     // AES-GCM appends the 16-byte tag; the nonce is stored alongside.
-    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut buffer)
+    key.seal_in_place_append_tag(nonce, Aad::from(aad), &mut buffer)
         .expect("AES-GCM sealing cannot fail with valid inputs");
     let mut packed = Vec::with_capacity(12 + buffer.len());
     packed.extend_from_slice(&nonce_bytes);
@@ -70,7 +75,7 @@ fn seal_with(key: &LessSafeKey, rng: &SystemRandom, plain: &str) -> String {
 
 /// Opens one sealed string back to plain text; `None` on tampering or a
 /// foreign `enc:v1:` payload (e.g. the encryption key was rotated).
-fn open_with(key: &LessSafeKey, sealed: &str) -> Option<String> {
+fn open_with(key: &LessSafeKey, sealed: &str, aad: &[u8]) -> Option<String> {
     let payload = sealed.strip_prefix(PREFIX)?;
     use base64::engine::general_purpose::STANDARD as B64;
     let mut packed = B64.decode(payload).ok()?;
@@ -81,7 +86,7 @@ fn open_with(key: &LessSafeKey, sealed: &str) -> Option<String> {
     nonce_bytes.copy_from_slice(&packed[..12]);
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
     let plain = key
-        .open_in_place(nonce, Aad::empty(), &mut packed[12..])
+        .open_in_place(nonce, Aad::from(aad), &mut packed[12..])
         .ok()?;
     String::from_utf8(plain.to_vec()).ok()
 }
@@ -108,7 +113,7 @@ pub fn seal_string(plain: &str) -> String {
         }
         return plain.to_string();
     };
-    seal_with(&LessSafeKey::new(key), &SystemRandom::new(), plain)
+    seal_with(&LessSafeKey::new(key), &SystemRandom::new(), plain, &[])
 }
 
 /// Opens a single sealed secret back to plain text. Clear-text values
@@ -123,11 +128,48 @@ pub fn open_string(sealed: &str) -> Option<String> {
         return Some(sealed.to_string());
     }
     let key = instance_key()?;
-    let opened = open_with(&LessSafeKey::new(key), sealed);
+    let opened = open_with(&LessSafeKey::new(key), sealed, &[]);
     if opened.is_none() {
         tracing::warn!(
             "a sealed secret could not be opened; is PINGWAF_SECRET_KEY \
              unchanged since it was stored?"
+        );
+    }
+    opened
+}
+
+/// Seals a standalone secret with caller-provided authenticated additional
+/// data (AAD). Used by features that want the ciphertext bound to a row or
+/// field (authentication-center settings and binding secrets).
+pub fn seal_string_with_aad(plain: &str, aad: &[u8]) -> Option<String> {
+    if plain.is_empty() {
+        return Some(String::new());
+    }
+    let key = instance_key()?;
+    Some(seal_with(
+        &LessSafeKey::new(key),
+        &SystemRandom::new(),
+        plain,
+        aad,
+    ))
+}
+
+/// Opens a secret sealed by [`seal_string_with_aad`]. Legacy plaintext rows
+/// pass through unchanged; sealed rows fail closed when the key or AAD does
+/// not match.
+pub fn open_string_with_aad(sealed: &str, aad: &[u8]) -> Option<String> {
+    if sealed.is_empty() {
+        return Some(String::new());
+    }
+    if !sealed.starts_with(PREFIX) {
+        return Some(sealed.to_string());
+    }
+    let key = instance_key()?;
+    let opened = open_with(&LessSafeKey::new(key), sealed, aad);
+    if opened.is_none() {
+        tracing::warn!(
+            "a sealed secret could not be opened; is PINGWAF_SECRET_KEY \
+             unchanged and is the row bound to the expected context?"
         );
     }
     opened
@@ -155,7 +197,7 @@ pub fn seal_config(config: &mut Value) {
     for name in SECRET_KEYS {
         let sealed = match object.get(name).and_then(Value::as_str) {
             Some(value) if !value.is_empty() && !value.starts_with(PREFIX) => {
-                seal_with(&key, &rng, value)
+                seal_with(&key, &rng, value, &[])
             },
             _ => continue,
         };
@@ -178,7 +220,7 @@ pub fn open_config(config: &mut Value) {
     for name in SECRET_KEYS {
         let opened = match object.get(name).and_then(Value::as_str) {
             Some(value) if value.starts_with(PREFIX) => {
-                match open_with(&key, value) {
+                match open_with(&key, value, &[]) {
                     Some(plain) => plain,
                     None => {
                         tracing::warn!(
@@ -217,29 +259,29 @@ mod tests {
     fn sealed_values_roundtrip_and_are_opaque() {
         let (unbound, rng) = test_key();
         let key = LessSafeKey::new(unbound);
-        let sealed = seal_with(&key, &rng, "s3cret-密码");
+        let sealed = seal_with(&key, &rng, "s3cret-密码", &[]);
         assert!(sealed.starts_with(PREFIX));
         assert!(!sealed.contains("s3cret"));
         // Each seal uses a fresh nonce.
-        let again = seal_with(&key, &rng, "s3cret-密码");
+        let again = seal_with(&key, &rng, "s3cret-密码", &[]);
         assert_ne!(sealed, again);
-        assert_eq!(open_with(&key, &sealed).unwrap(), "s3cret-密码");
+        assert_eq!(open_with(&key, &sealed, &[]).unwrap(), "s3cret-密码");
     }
 
     #[test]
     fn open_rejects_tampered_and_foreign_payloads() {
         let (unbound, rng) = test_key();
         let key = LessSafeKey::new(unbound);
-        let sealed = seal_with(&key, &rng, "value");
+        let sealed = seal_with(&key, &rng, "value", &[]);
         // Flip one ciphertext byte.
         let mut chars = sealed.into_bytes();
         let last = chars.len() - 1;
         chars[last] = if chars[last] == b'A' { b'B' } else { b'A' };
         let tampered = String::from_utf8(chars).unwrap();
         // Either base64 decode fails or GCM authentication fails.
-        assert!(open_with(&key, &tampered).is_none());
-        assert!(open_with(&key, "enc:v1:not-base64!").is_none());
-        assert!(open_with(&key, "plain-value").is_none());
+        assert!(open_with(&key, &tampered, &[]).is_none());
+        assert!(open_with(&key, "enc:v1:not-base64!", &[]).is_none());
+        assert!(open_with(&key, "plain-value", &[]).is_none());
     }
 
     #[test]
@@ -267,7 +309,7 @@ mod tests {
         // Manually seal smtp_pass (the env-driven seal_config is covered by
         // integration; the field walk is identical).
         let object = config.as_object_mut().unwrap();
-        let sealed = seal_with(&key, &rng, "hunter2");
+        let sealed = seal_with(&key, &rng, "hunter2", &[]);
         object.insert("smtp_pass".to_string(), json!(sealed.clone()));
         // Non-secret fields untouched.
         assert_eq!(config["smtp_host"], json!("smtp.example.com"));
@@ -278,11 +320,23 @@ mod tests {
         let obj = restored.as_object_mut().unwrap();
         for name in SECRET_KEYS {
             if let Some(value) = obj.get(name).and_then(Value::as_str) {
-                if let Some(plain) = open_with(&key, value) {
+                if let Some(plain) = open_with(&key, value, &[]) {
                     obj.insert(name.to_string(), json!(plain));
                 }
             }
         }
         assert_eq!(restored["smtp_pass"], json!("hunter2"));
+    }
+
+    #[test]
+    fn aad_binds_ciphertext_to_context() {
+        let (unbound, rng) = test_key();
+        let key = LessSafeKey::new(unbound);
+        let sealed = seal_with(&key, &rng, "context-secret", b"binding-a");
+        assert_eq!(
+            open_with(&key, &sealed, b"binding-a"),
+            Some("context-secret".to_string())
+        );
+        assert!(open_with(&key, &sealed, b"binding-b").is_none());
     }
 }

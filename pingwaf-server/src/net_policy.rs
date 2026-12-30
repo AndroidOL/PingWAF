@@ -3,11 +3,11 @@
 //! Config validation rejects obvious private hostnames and address literals,
 //! but a public hostname can resolve to a private or metadata address (and can
 //! change between lookups). The resolver here validates every resolved
-//! address when the HTTP client or LDAP connection is actually established and
-//! pins the connection to those validated addresses, so a later DNS answer
-//! cannot redirect an already approved request.
+//! address when the HTTP client connection is established and pins the
+//! connection to those validated addresses, so a later DNS answer cannot
+//! redirect an already approved request.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,11 +34,34 @@ fn blocked_special_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Cloud metadata endpoints that must stay unreachable even when the operator
+/// opts into private-network access. Link-local metadata (169.254.169.254 /
+/// fe80::/10) is covered by [`blocked_special_ip`]; the entries here are the
+/// non-link-local endpoints (Alibaba, Oracle, AWS IPv6 IMDS and ECS task
+/// metadata) that otherwise sit inside allowed private/CGNAT/ULA ranges.
+fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => matches!(
+            v4.octets(),
+            [100, 100, 100, 200]
+                | [169, 254, 169, 254]
+                | [169, 254, 170, 2]
+                | [192, 0, 0, 192]
+        ),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_cloud_metadata_ip(IpAddr::V4(v4));
+            }
+            v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        },
+    }
+}
+
 /// Validates one resolved address against the identity provider egress policy.
 pub fn validate_ip(ip: IpAddr, allow_private: bool) -> Result<(), String> {
-    if blocked_special_ip(ip) {
+    if blocked_special_ip(ip) || is_cloud_metadata_ip(ip) {
         return Err(
-            "resolved address is link-local, metadata or otherwise special"
+            "resolved address is link-local, cloud metadata or otherwise special"
                 .to_string(),
         );
     }
@@ -163,6 +186,15 @@ mod tests {
         assert!(validate_ip("fe80::1".parse().unwrap(), true).is_err());
         assert!(validate_ip("::ffff:169.254.169.254".parse().unwrap(), true)
             .is_err());
+        // Cloud metadata endpoints stay blocked when private networks are
+        // explicitly allowed (Alibaba CGNAT metadata, Oracle metadata and AWS
+        // IPv6 IMDS).
+        assert!(validate_ip("100.100.100.200".parse().unwrap(), true).is_err());
+        assert!(validate_ip("192.0.0.192".parse().unwrap(), true).is_err());
+        assert!(validate_ip("fd00:ec2::254".parse().unwrap(), true).is_err());
+        assert!(validate_ip("::ffff:100.100.100.200".parse().unwrap(), true)
+            .is_err());
+        assert!(validate_ip("fd00::1".parse().unwrap(), true).is_ok());
         assert!(validate_ip("93.184.216.34".parse().unwrap(), false).is_ok());
     }
 

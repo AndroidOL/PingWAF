@@ -2341,6 +2341,8 @@
       "oidcProviderSecretStored": "已保存密钥 —— 留空表示保持不变，或输入新值。",
       "oidcProviderScopes": "额外 scopes",
       "oidcProviderScopesHint": "除 'openid' 之外的 scope，空格分隔。通常为 'email profile'。",
+      "oidcProviderAllowPrivate": "允许访问内网身份源",
+      "oidcProviderAllowPrivateHint": "内网 IdP 需要开启；链路本地与云 metadata 地址始终拒绝。",
       "oidcProviderEnabled": "可供站点使用",
       "oidcProviderEnabledHint": "禁用的身份源无法被选择，已使用它的站点也会停止认证。",
       "oidcProviderDisabled": "已禁用",

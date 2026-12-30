@@ -23,6 +23,8 @@ pub mod oidc_providers {
         /// A disabled provider cannot be selected by a site, and a site that
         /// already points at it stops enforcing the gate.
         pub enabled: bool,
+        /// Explicit opt-in for reaching private-network IdPs from the portal.
+        pub allow_private_network: bool,
         /// Issuer URL, absolute http(s), without a trailing slash.
         pub issuer: String,
         pub client_id: String,

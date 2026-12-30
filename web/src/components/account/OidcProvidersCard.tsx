@@ -41,6 +41,7 @@ interface FormState {
   clientSecret: string
   scopes: string
   enabled: boolean
+  allowPrivateNetwork: boolean
   /** True once the user emptied the secret field of a stored value. */
   clearedSecret: boolean
 }
@@ -52,6 +53,7 @@ const EMPTY_FORM: FormState = {
   clientSecret: '',
   scopes: '',
   enabled: true,
+  allowPrivateNetwork: false,
   clearedSecret: false,
 }
 
@@ -67,6 +69,7 @@ function formFrom(provider: OidcProvider): FormState {
       .filter((scope) => scope !== OIDC_ALWAYS_SCOPE)
       .join(' '),
     enabled: provider.enabled,
+    allowPrivateNetwork: provider.allow_private_network,
     clearedSecret: false,
   }
 }
@@ -115,6 +118,7 @@ export function OidcProvidersCard({ canWrite }: { canWrite: boolean }) {
         client_id: form.clientId.trim(),
         scopes,
         enabled: form.enabled,
+        allow_private_network: form.allowPrivateNetwork,
       }
       if (editing) {
         return oidcProviderApi.update(editing.id, {
@@ -405,6 +409,13 @@ function ProviderForm({
         value={form.scopes}
         placeholder="email profile"
         onChange={(event) => patch({ scopes: event.target.value })}
+      />
+
+      <Switch
+        checked={form.allowPrivateNetwork}
+        onCheckedChange={(checked) => patch({ allowPrivateNetwork: checked })}
+        label={t('pages.account.oidcProviderAllowPrivate')}
+        description={t('pages.account.oidcProviderAllowPrivateHint')}
       />
 
       <Switch

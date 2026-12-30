@@ -520,8 +520,8 @@ pub(crate) fn is_reserved_builtin_provider_name(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case(BUILTIN_PROVIDER_NAME)
 }
 
-async fn load_settings_by_db(
-    db: &DatabaseConnection,
+async fn load_settings_by_db<C: ConnectionTrait>(
+    db: &C,
 ) -> Result<PortalSettings, ApiError> {
     let row = instance_setting::Entity::find_by_id(SETTINGS_KEY)
         .one(db)
@@ -541,8 +541,8 @@ pub(crate) async fn enabled_in_db(
 
 /// Whether an external provider is referenced by the portal configuration at
 /// all, so it cannot be deleted out from under the portal.
-pub(crate) async fn provider_is_referenced(
-    db: &DatabaseConnection,
+pub(crate) async fn provider_is_referenced<C: ConnectionTrait>(
+    db: &C,
     provider_id: Uuid,
 ) -> Result<bool, ApiError> {
     let settings = load_settings_by_db(db).await?;
@@ -551,8 +551,8 @@ pub(crate) async fn provider_is_referenced(
 
 /// Whether an external provider is actively used for portal OIDC login, so it
 /// cannot be disabled while sessions depend on it.
-pub(crate) async fn provider_is_active_external_idp(
-    db: &DatabaseConnection,
+pub(crate) async fn provider_is_active_external_idp<C: ConnectionTrait>(
+    db: &C,
     provider_id: Uuid,
 ) -> Result<bool, ApiError> {
     let settings = load_settings_by_db(db).await?;
@@ -621,6 +621,7 @@ async fn upsert_builtin_provider<C: ConnectionTrait>(
         let mut active: oidc_provider::ActiveModel = row.into();
         active.name = Set(BUILTIN_PROVIDER_NAME.to_string());
         active.enabled = Set(settings.enabled && !issuer.is_empty());
+        active.allow_private_network = Set(false);
         active.issuer = Set(issuer);
         active.client_id = Set(PORTAL_CLIENT_ID.to_string());
         active.client_secret = Set(String::new());
@@ -632,6 +633,7 @@ async fn upsert_builtin_provider<C: ConnectionTrait>(
             id: Set(*BUILTIN_PROVIDER_ID),
             name: Set(BUILTIN_PROVIDER_NAME.to_string()),
             enabled: Set(settings.enabled && !issuer.is_empty()),
+            allow_private_network: Set(false),
             issuer: Set(issuer),
             client_id: Set(PORTAL_CLIENT_ID.to_string()),
             client_secret: Set(String::new()),
@@ -694,8 +696,8 @@ async fn revoke_disallowed_sessions<C: ConnectionTrait>(
 
 /// Deletes sessions and pending logins bound to a provider whose issuer is
 /// changing, so an old subject can never silently map to a new issuer.
-pub(crate) async fn revoke_provider_sessions(
-    db: &DatabaseConnection,
+pub(crate) async fn revoke_provider_sessions<C: ConnectionTrait>(
+    db: &C,
     provider_id: Uuid,
 ) -> Result<(), ApiError> {
     let target = provider_id.to_string();
@@ -892,7 +894,9 @@ mod tests {
         db.execute_unprepared(
             "CREATE TEMP TABLE oidc_providers (
                 id uuid PRIMARY KEY, name text NOT NULL,
-                enabled boolean NOT NULL, issuer text NOT NULL,
+                enabled boolean NOT NULL,
+                allow_private_network boolean NOT NULL DEFAULT false,
+                issuer text NOT NULL,
                 client_id text NOT NULL, client_secret text NOT NULL,
                 scopes jsonb NOT NULL, created_at timestamptz NOT NULL,
                 updated_at timestamptz NOT NULL

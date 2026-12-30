@@ -134,6 +134,14 @@ pub mod auth_center_flows {
         pub client_id: String,
         pub next: String,
         pub link_user_id: Option<Uuid>,
+        /// Downstream requested scopes (space separated, normalised).
+        pub scope: String,
+        /// Downstream PKCE S256 challenge.
+        pub code_challenge: String,
+        /// Upstream nonce sent to the external OIDC provider.
+        pub upstream_nonce: String,
+        /// Downstream OAuth state returned on authorization redirect.
+        pub downstream_state: String,
         pub created_at: DateTimeUtc,
         pub expires_at: DateTimeUtc,
     }

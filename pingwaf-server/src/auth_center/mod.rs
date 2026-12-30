@@ -6,6 +6,7 @@
 //! following milestones without changing this storage model.
 
 pub mod oidc;
+pub mod runtime;
 pub mod settings;
 
 use std::collections::BTreeMap;
@@ -40,10 +41,46 @@ pub struct PluginInfo {
     pub secret_fields: Vec<&'static str>,
 }
 
+/// Start of a browser login flow returned by a redirect-style plugin.
+#[derive(Clone, Debug)]
+pub struct LoginStart {
+    pub redirect_url: String,
+    /// PKCE verifier the plugin generated for the upstream exchange, if any.
+    pub pkce_verifier: Option<String>,
+}
+
+/// Context passed to `start_login`.
+#[derive(Clone, Debug)]
+pub struct StartLoginContext<'a> {
+    pub redirect_uri: &'a str,
+    pub state: &'a str,
+    pub nonce: &'a str,
+}
+
+/// Context passed to `complete_login` after the upstream callback.
+#[derive(Clone, Debug)]
+pub struct LoginCallbackContext<'a> {
+    pub code: &'a str,
+    pub redirect_uri: &'a str,
+    pub nonce: &'a str,
+    pub pkce_verifier: &'a str,
+}
+
+/// Normalised identity returned by a plugin after a successful login.
+#[derive(Clone, Debug)]
+pub struct ExternalIdentity {
+    pub subject: String,
+    pub issuer: Option<String>,
+    pub email: Option<String>,
+    pub name: Option<String>,
+    pub claims: serde_json::Map<String, Value>,
+}
+
 /// Built-in provider plugin contract.
 ///
-/// Plugins only perform pure config validation and connection testing here;
-/// browser login flows are wired in the runtime milestone.
+/// Plugins perform config validation, connection testing and browser login
+/// protocol handling; the center runtime owns state/cookies, codes and the
+/// downstream OIDC Provider facade.
 #[async_trait::async_trait]
 pub trait AuthProviderPlugin: Send + Sync {
     fn kind(&self) -> &'static str;
@@ -75,6 +112,34 @@ pub trait AuthProviderPlugin: Send + Sync {
         binding_config: Option<&Value>,
         secrets: Option<&BTreeMap<String, String>>,
     ) -> Result<Value, String>;
+
+    /// Starts a browser login flow and returns the upstream redirect URL.
+    async fn start_login(
+        &self,
+        _provider_config: &Value,
+        _binding_config: &Value,
+        _secrets: &BTreeMap<String, String>,
+        _ctx: &StartLoginContext<'_>,
+    ) -> Result<LoginStart, String> {
+        Err(format!(
+            "provider kind '{}' does not support browser login yet",
+            self.kind()
+        ))
+    }
+
+    /// Completes a browser login flow after the upstream redirect.
+    async fn complete_login(
+        &self,
+        _provider_config: &Value,
+        _binding_config: &Value,
+        _secrets: &BTreeMap<String, String>,
+        _ctx: &LoginCallbackContext<'_>,
+    ) -> Result<ExternalIdentity, String> {
+        Err(format!(
+            "provider kind '{}' does not support browser login yet",
+            self.kind()
+        ))
+    }
 }
 
 static OIDC_PLUGIN: oidc::OidcPlugin = oidc::OidcPlugin;

@@ -7413,3 +7413,52 @@ Return enabled console bindings as minimal items; administrators only.
 ### GET /auth-center/consumers/portal/bindings
 
 Return enabled portal bindings as minimal items; administrators only.
+
+### Identity center OIDC Provider facade (Phase 1B)
+
+The center's loopback listener (default `127.0.0.1:9082`, configurable with
+`PINGWAF_AUTH_CENTER_ADDR`) publishes the OIDC Provider facade under
+`{public_url}/auth-center`. Downstream clients use one binding's derived
+`client_id` (`binding-{consumer_kind}-{binding_id}`) and derived client secret;
+the upstream provider plugin (Phase 1B: OIDC) is hidden behind these endpoints.
+Login state is one-time, cookie-bound and PKCE S256 protected; authorization
+codes are short-lived and consumed atomically.
+
+### GET /auth-center/.well-known/openid-configuration
+
+Return the OIDC discovery document with `issuer`
+`{public_url}/auth-center`, authorization/token/jwks endpoints, ES256 signing
+and S256 PKCE metadata. Returns `404` when the center is disabled.
+
+### GET /auth-center/oauth2/authorize
+
+Start a browser login for a binding client. Requires `response_type=code`,
+`client_id`, an exact consumer `redirect_uri` (site: configured
+`site_oidc.redirect_url/redirect_path`; console:
+`{console_public_url}/api/v1/auth/oidc/{binding_id}/callback`; portal:
+`{portal_public_url}/login/oidc/callback`), scope containing `openid` and
+PKCE S256 `code_challenge`. Creates a single-use flow row and state cookie,
+then redirects to the upstream OIDC provider.
+
+### GET /auth-center/oauth2/callback
+
+Upstream OIDC callback. Validates state cookie and one-time flow row, exchanges
+the upstream code, validates the upstream ID token/nonce, filters claims by
+scope and configured `extra_claims`, stores a one-time center authorization
+code and redirects back to the downstream `redirect_uri` with `code` and
+`state`.
+
+### POST /auth-center/oauth2/token
+
+Exchange a center authorization code. Accepts form
+`grant_type=authorization_code`, `code`, `redirect_uri`, `code_verifier` and
+client credentials either via HTTP Basic or `client_id`/`client_secret` form
+fields. Validates the derived client credentials, exact redirect URI, S256 PKCE
+and atomically consumes the code once; returns `access_token`, `token_type`,
+`expires_in` and an ES256 `id_token` with center `iss`/`aud`/`exp` and the
+binding's filtered claims.
+
+### GET /auth-center/oauth2/jwks
+
+Return the center's ES256 signing JWK (`kty`, `crv`, `x`, `y`, `kid`, `alg`,
+`use`). Returns `404` when the center is disabled.

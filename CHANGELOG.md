@@ -19,6 +19,13 @@ verbatim for reference and attribution, and is not maintained here.
   per-consumer bindings and masked secret fields. Legacy site/console/provider
   stores are not read or modified in this phase; migration and runtime facade
   work follow in later milestones.
+- **Identity center Phase 1B OIDC Provider facade.** Adds the center's
+  loopback authentication listener (`PINGWAF_AUTH_CENTER_ADDR`, default
+  `127.0.0.1:9082`), discovery/JWKS/authorize/callback/token endpoints under
+  `/auth-center`, one-time state/cookie-bound login flows with upstream OIDC
+  plugin login and PKCE S256, single-use authorization codes, ES256 ID tokens,
+  consumer redirect-URI validation (console/portal/site), and scope/extra-claim
+  filtered ID-token claims.
 
 - **OIDC cookie secret generator and validation.** The site OIDC panel can
   generate a random 64-character lowercase hexadecimal cookie secret

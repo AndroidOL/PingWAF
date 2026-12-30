@@ -180,10 +180,31 @@ async fn update_settings(
         kid: current.kid.clone(),
     })
     .map_err(ApiError::internal_generic)?;
+    let mut started = false;
+    if enabled {
+        started = state
+            .auth_center_runtime
+            .ensure_started(&state)
+            .await
+            .map_err(|message| {
+                ApiError::Internal(format!(
+                    "could not start authentication center: {message}"
+                ))
+            })?;
+    }
     let now = Utc::now();
     let existing = auth_center_setting::Entity::find_by_id(1)
         .one(&state.db)
-        .await?;
+        .await;
+    let existing = match existing {
+        Ok(row) => row,
+        Err(err) => {
+            if started {
+                state.auth_center_runtime.stop().await;
+            }
+            return Err(err.into());
+        },
+    };
     let row = if let Some(existing) = existing {
         let mut active: auth_center_setting::ActiveModel = existing.into();
         active.enabled = Set(enabled);
@@ -194,9 +215,17 @@ async fn update_settings(
         active.jwk_y = Set(material.jwk_y);
         active.kid = Set(material.kid);
         active.updated_at = Set(now);
-        active.update(&state.db).await?
+        match active.update(&state.db).await {
+            Ok(row) => row,
+            Err(err) => {
+                if started {
+                    state.auth_center_runtime.stop().await;
+                }
+                return Err(err.into());
+            },
+        }
     } else {
-        auth_center_setting::ActiveModel {
+        let insert = auth_center_setting::ActiveModel {
             id: Set(1),
             enabled: Set(enabled),
             public_url: Set(public_url),
@@ -206,10 +235,20 @@ async fn update_settings(
             jwk_y: Set(material.jwk_y),
             kid: Set(material.kid),
             updated_at: Set(now),
+        };
+        match insert.insert(&state.db).await {
+            Ok(row) => row,
+            Err(err) => {
+                if started {
+                    state.auth_center_runtime.stop().await;
+                }
+                return Err(err.into());
+            },
         }
-        .insert(&state.db)
-        .await?
     };
+    if !enabled {
+        state.auth_center_runtime.stop().await;
+    }
     Ok(Json(settings_view(&row)))
 }
 

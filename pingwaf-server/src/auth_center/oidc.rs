@@ -3,9 +3,16 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use serde_json::{json, Map, Value};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 
-use super::{AuthProviderPlugin, PluginFieldInfo};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+use super::{
+    AuthProviderPlugin, ExternalIdentity, LoginCallbackContext, LoginStart,
+    PluginFieldInfo, StartLoginContext,
+};
 use crate::auth::oidc::{self, OidcClientConfig};
 
 pub const KIND: &str = "oidc";
@@ -50,7 +57,10 @@ impl OidcPlugin {
         let obj = config
             .as_object()
             .ok_or_else(|| "config must be a JSON object".to_string())?;
-        reject_unknown_keys(obj, &["client_id", "scopes", "auto_provision"])?;
+        reject_unknown_keys(
+            obj,
+            &["client_id", "scopes", "auto_provision", "extra_claims"],
+        )?;
         let client_id = obj
             .get("client_id")
             .and_then(Value::as_str)
@@ -70,10 +80,12 @@ impl OidcPlugin {
             Some(value) => normalize_scopes(value)?,
         };
         let auto_provision = optional_bool(obj, "auto_provision", false)?;
+        let extra_claims = normalize_extra_claims(obj.get("extra_claims"))?;
         Ok(json!({
             "client_id": client_id,
             "scopes": scopes,
             "auto_provision": auto_provision,
+            "extra_claims": extra_claims,
         }))
     }
 
@@ -164,6 +176,14 @@ impl AuthProviderPlugin for OidcPlugin {
                 secret: false,
                 default: Some(json!(false)),
             },
+            PluginFieldInfo {
+                key: "extra_claims",
+                scope: "binding",
+                input: "text_list",
+                required: false,
+                secret: false,
+                default: Some(json!([])),
+            },
         ]
     }
 
@@ -241,6 +261,167 @@ impl AuthProviderPlugin for OidcPlugin {
             "end_session_endpoint": discovery.end_session_endpoint,
         }))
     }
+
+    async fn start_login(
+        &self,
+        provider_config: &Value,
+        binding_config: &Value,
+        secrets: &BTreeMap<String, String>,
+        ctx: &StartLoginContext<'_>,
+    ) -> Result<LoginStart, String> {
+        let provider = Self::parse_provider_config(provider_config)?;
+        Self::validate_secrets(secrets)?;
+        let binding = Self::parse_binding_config(binding_config)?;
+        let client = client_config(&provider, &binding, secrets);
+        let allow_private =
+            provider["allow_private_network"].as_bool().unwrap_or(false);
+        let allow_insecure =
+            provider["allow_insecure_http"].as_bool().unwrap_or(false);
+        let discovery = oidc::discover_config(&client)
+            .await
+            .map_err(|err| format!("OIDC discovery failed: {err}"))?;
+        for (name, raw) in [
+            ("authorization_endpoint", &discovery.authorization_endpoint),
+            ("token_endpoint", &discovery.token_endpoint),
+            ("jwks_uri", &discovery.jwks_uri),
+        ] {
+            validate_endpoint(raw, allow_private, allow_insecure).map_err(
+                |message| format!("OIDC {name} rejected: {message}"),
+            )?;
+        }
+        let mut url = url::Url::parse(&discovery.authorization_endpoint)
+            .map_err(|_| "Invalid OIDC authorization endpoint".to_string())?;
+        let verifier = random_url_token(32);
+        let challenge =
+            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let scopes = binding["scopes"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("response_type", "code")
+                .append_pair("client_id", &client.client_id)
+                .append_pair("redirect_uri", ctx.redirect_uri)
+                .append_pair("scope", &scopes)
+                .append_pair("state", ctx.state)
+                .append_pair("nonce", ctx.nonce)
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256");
+        }
+        Ok(LoginStart {
+            redirect_url: url.to_string(),
+            pkce_verifier: Some(verifier),
+        })
+    }
+
+    async fn complete_login(
+        &self,
+        provider_config: &Value,
+        binding_config: &Value,
+        secrets: &BTreeMap<String, String>,
+        ctx: &LoginCallbackContext<'_>,
+    ) -> Result<ExternalIdentity, String> {
+        let provider = Self::parse_provider_config(provider_config)?;
+        Self::validate_secrets(secrets)?;
+        let binding = Self::parse_binding_config(binding_config)?;
+        let client = client_config(&provider, &binding, secrets);
+        let allow_private =
+            provider["allow_private_network"].as_bool().unwrap_or(false);
+        let allow_insecure =
+            provider["allow_insecure_http"].as_bool().unwrap_or(false);
+        let discovery = oidc::discover_config(&client)
+            .await
+            .map_err(|err| format!("OIDC discovery failed: {err}"))?;
+        for (name, raw) in [
+            ("authorization_endpoint", &discovery.authorization_endpoint),
+            ("token_endpoint", &discovery.token_endpoint),
+            ("jwks_uri", &discovery.jwks_uri),
+        ] {
+            validate_endpoint(raw, allow_private, allow_insecure).map_err(
+                |message| format!("OIDC {name} rejected: {message}"),
+            )?;
+        }
+        let tokens = oidc::exchange_code_config(
+            &client,
+            &discovery,
+            ctx.code,
+            ctx.redirect_uri,
+            ctx.pkce_verifier,
+        )
+        .await
+        .map_err(|err| format!("OIDC token exchange failed: {err}"))?;
+        let id_token = tokens
+            .get("id_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "OIDC provider returned no id_token".to_string())?;
+        let jwks = oidc::fetch_jwks(&discovery)
+            .await
+            .map_err(|err| format!("OIDC JWKS fetch failed: {err}"))?;
+        let claims =
+            oidc::validate_id_token_config(&client, &jwks, id_token, ctx.nonce)
+                .map_err(|err| format!("OIDC ID token rejected: {err}"))?;
+        let claims_obj = claims
+            .as_object()
+            .ok_or_else(|| "OIDC claims are not an object".to_string())?
+            .clone();
+        let subject = claims_obj
+            .get("sub")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if subject.is_empty() {
+            return Err("OIDC ID token has no subject".to_string());
+        }
+        let email = claims_obj
+            .get("email")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let name = claims_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok(ExternalIdentity {
+            subject,
+            issuer: Some(discovery.issuer),
+            email,
+            name,
+            claims: claims_obj,
+        })
+    }
+}
+
+fn random_url_token(bytes: usize) -> String {
+    let data: Vec<u8> = (0..bytes).map(|_| rand::random::<u8>()).collect();
+    URL_SAFE_NO_PAD.encode(data)
+}
+
+fn client_config(
+    provider: &Value,
+    binding: &Value,
+    secrets: &BTreeMap<String, String>,
+) -> OidcClientConfig {
+    OidcClientConfig {
+        issuer: provider["issuer"].as_str().unwrap_or_default().to_string(),
+        client_id: binding["client_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        client_secret: secrets
+            .get("client_secret")
+            .cloned()
+            .unwrap_or_default(),
+        allow_insecure_http: provider["allow_insecure_http"]
+            .as_bool()
+            .unwrap_or(false),
+    }
 }
 
 fn reject_unknown_keys(
@@ -296,6 +477,42 @@ fn normalize_scopes(value: &Value) -> Result<Vec<String>, String> {
         }
     }
     Ok(scopes)
+}
+
+fn normalize_extra_claims(
+    value: Option<&Value>,
+) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = value.as_array() else {
+        return Err("extra_claims must be an array of strings".to_string());
+    };
+    if items.len() > 64 {
+        return Err("at most 64 extra_claims are supported".to_string());
+    }
+    let mut claims = Vec::new();
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            return Err("extra_claims must be an array of strings".to_string());
+        };
+        let claim = raw.trim();
+        if claim.is_empty() {
+            continue;
+        }
+        if claim.len() > 256 {
+            return Err(
+                "extra claim names must be at most 256 characters".to_string()
+            );
+        }
+        if !claims.contains(&claim.to_string()) {
+            claims.push(claim.to_string());
+        }
+    }
+    Ok(claims)
 }
 
 fn validate_issuer(
@@ -474,6 +691,7 @@ mod tests {
         assert_eq!(config["client_id"], "pingwaf");
         assert_eq!(config["scopes"], json!(["openid", "email", "profile"]));
         assert_eq!(config["auto_provision"], false);
+        assert_eq!(config["extra_claims"], json!([]));
 
         assert!(p
             .validate_binding_config(

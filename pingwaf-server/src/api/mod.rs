@@ -13,6 +13,7 @@ pub mod api_protection;
 pub mod asn;
 pub mod auth;
 pub mod auth_center;
+pub mod auth_center_oauth;
 pub mod blocked_ips;
 pub mod bot;
 pub mod cache;

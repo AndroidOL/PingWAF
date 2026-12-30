@@ -245,6 +245,8 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
         control_tls: control_tls.clone(),
         protection: Arc::new(api::self_protection::SelfProtection::new()),
         unified_auth: api::unified_auth::PortalRuntime::default(),
+        auth_center_runtime:
+            crate::auth_center::runtime::AuthCenterRuntime::default(),
     };
 
     // All-in-one: the embedded data plane issues ACME certificates into its
@@ -351,6 +353,26 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
         Err(err) => tracing::warn!(
             error = %err,
             "could not read unified auth settings; portal not started"
+        ),
+    }
+
+    // ── 6h. Authentication center facade (loopback only) ────────────────────
+    match crate::auth_center::runtime::enabled_in_db(&db).await {
+        Ok(true) => {
+            if let Err(message) =
+                state.auth_center_runtime.ensure_started(&state).await
+            {
+                tracing::error!(
+                    %message,
+                    "auth center is enabled but its listener could not start; \
+                     fix the listener and save the settings again"
+                );
+            }
+        },
+        Ok(false) => {},
+        Err(err) => tracing::warn!(
+            error = %err,
+            "could not read auth center settings; listener not started"
         ),
     }
 

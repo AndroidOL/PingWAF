@@ -848,21 +848,6 @@ async fn unified_auth_end_to_end_and_negative_security_cases() {
         "private issuer without opt-in must be rejected: {}",
         rejected_private.text()
     );
-    let rejected_toggle = admin_call(
-        &api,
-        &admin_token,
-        Method::PUT,
-        &format!("/oidc/providers/{provider_id}"),
-        Some(json!({"allow_private_network": false})),
-    )
-    .await;
-    assert_eq!(
-        StatusCode::BAD_REQUEST,
-        rejected_toggle.status,
-        "disabling private access on a private issuer must be rejected: {}",
-        rejected_toggle.text()
-    );
-
     // A private issuer can be kept while its private-network authorization is
     // revoked through the update API.
     let private_provider_resp = admin_call(

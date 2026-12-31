@@ -506,7 +506,14 @@ impl AuthProviderPlugin for OAuth2Plugin {
             })?;
         let email = claim_string(claims_obj, email_claim);
         let name = claim_string(claims_obj, name_claim);
-        let mut claims = claims_obj.clone();
+        let mut claims = Map::new();
+        if let Some(extra_claims) = binding["extra_claims"].as_array() {
+            for claim in extra_claims.iter().filter_map(Value::as_str) {
+                if let Some(value) = claims_obj.get(claim) {
+                    claims.insert(claim.to_string(), value.clone());
+                }
+            }
+        }
         claims.insert("sub".to_string(), Value::String(subject.clone()));
         if let Some(email) = email.as_ref() {
             claims.insert("email".to_string(), Value::String(email.clone()));
@@ -880,6 +887,145 @@ mod tests {
         let base = spawn_oauth2_unit_stub(app).await;
         let err = oauth2_complete(&base).await.unwrap_err();
         assert!(err.contains("userinfo"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn missing_mapped_claims_drop_raw_standard_claims_and_keep_only_extra_claims(
+    ) {
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        let app = Router::new()
+            .route(
+                "/token",
+                post(|| async {
+                    (StatusCode::OK, Json(json!({"access_token": "token"})))
+                }),
+            )
+            .route(
+                "/userinfo",
+                get(|| async {
+                    Json(json!({
+                        "id": "alice",
+                        "email": "raw-user@example.com",
+                        "email_verified": true,
+                        "name": "Raw User Name",
+                        "corp_email": "",
+                        "display_name": "   ",
+                        "groups": ["staff"],
+                        "secret": "not-for-downstream",
+                    }))
+                }),
+            );
+        let base = spawn_oauth2_unit_stub(app).await;
+        let provider = json!({
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "userinfo_endpoint": format!("{base}/userinfo"),
+            "allow_private_network": true,
+            "allow_insecure_http": true,
+        });
+        let binding = json!({
+            "client_id": "client",
+            "scopes": ["openid", "email", "profile"],
+            "subject_claim": "id",
+            "email_claim": "corp_email",
+            "name_claim": "display_name",
+            "extra_claims": ["groups"],
+        });
+        let secrets = BTreeMap::from([(
+            "client_secret".to_string(),
+            "secret".to_string(),
+        )]);
+        let ctx = LoginCallbackContext {
+            code: "code",
+            redirect_uri: "https://cb.example.com/callback",
+            nonce: "nonce",
+            pkce_verifier: "verifier",
+        };
+        let identity = plugin()
+            .complete_login(&provider, &binding, &secrets, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(identity.subject, "alice");
+        assert!(identity.email.is_none());
+        assert!(identity.name.is_none());
+        assert_eq!(identity.claims["sub"], "alice");
+        assert_eq!(identity.claims["groups"], json!(["staff"]));
+        assert!(!identity.claims.contains_key("email"));
+        assert!(!identity.claims.contains_key("email_verified"));
+        assert!(!identity.claims.contains_key("name"));
+        assert!(!identity.claims.contains_key("secret"));
+    }
+
+    #[tokio::test]
+    async fn mapped_claims_override_conflicting_raw_values_without_exposing_other_claims(
+    ) {
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        let app = Router::new()
+            .route(
+                "/token",
+                post(|| async {
+                    (StatusCode::OK, Json(json!({"access_token": "token"})))
+                }),
+            )
+            .route(
+                "/userinfo",
+                get(|| async {
+                    Json(json!({
+                        "id": "bob",
+                        "email": "raw@example.com",
+                        "email_verified": true,
+                        "name": "Raw Name",
+                        "corp_email": "corp@example.com",
+                        "display_name": "Corp Name",
+                        "groups": ["staff"],
+                        "phone_number": "+10000000000",
+                    }))
+                }),
+            );
+        let base = spawn_oauth2_unit_stub(app).await;
+        let provider = json!({
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "userinfo_endpoint": format!("{base}/userinfo"),
+            "allow_private_network": true,
+            "allow_insecure_http": true,
+        });
+        let binding = json!({
+            "client_id": "client",
+            "scopes": ["openid", "email", "profile"],
+            "subject_claim": "id",
+            "email_claim": "corp_email",
+            "name_claim": "display_name",
+            "extra_claims": ["groups"],
+        });
+        let secrets = BTreeMap::from([(
+            "client_secret".to_string(),
+            "secret".to_string(),
+        )]);
+        let ctx = LoginCallbackContext {
+            code: "code",
+            redirect_uri: "https://cb.example.com/callback",
+            nonce: "nonce",
+            pkce_verifier: "verifier",
+        };
+        let identity = plugin()
+            .complete_login(&provider, &binding, &secrets, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(identity.email.as_deref(), Some("corp@example.com"));
+        assert_eq!(identity.name.as_deref(), Some("Corp Name"));
+        assert_eq!(identity.claims["sub"], "bob");
+        assert_eq!(identity.claims["email"], "corp@example.com");
+        assert_eq!(identity.claims["name"], "Corp Name");
+        assert_eq!(identity.claims["groups"], json!(["staff"]));
+        assert!(!identity.claims.contains_key("email_verified"));
+        assert!(!identity.claims.contains_key("phone_number"));
     }
 
     #[test]

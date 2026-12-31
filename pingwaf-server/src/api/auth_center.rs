@@ -379,8 +379,13 @@ fn provider_plugin(
     kind: &str,
 ) -> Result<&'static dyn crate::auth_center::AuthProviderPlugin, ApiError> {
     plugin_for(kind).ok_or_else(|| {
+        let supported = crate::auth_center::plugins()
+            .into_iter()
+            .map(|plugin| plugin.kind())
+            .collect::<Vec<_>>()
+            .join(", ");
         ApiError::BadRequest(format!(
-            "unsupported provider kind '{kind}'; supported kinds: oidc"
+            "unsupported provider kind '{kind}'; supported kinds: {supported}"
         ))
     })
 }

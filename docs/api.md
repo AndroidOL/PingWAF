@@ -7418,10 +7418,17 @@ use email as a cross-provider identity key; the same email from two providers
 remains a different `sub`. For OAuth2 bindings `subject_claim` must be a stable,
 unique, immutable identifier from the identity source (for example `id` or
 `sub`), not email or a display name; changing it changes the downstream
-`sub`, and a missing subject rejects login with no fallback. OAuth2 token
-exchange uses HTTP Basic first and only retries with `client_secret_post` when
-the token endpoint explicitly answers HTTP 400/401 with `invalid_client`; the
-OAuth2 connection test is an authorization endpoint reachability check only.
+`sub`, and a missing subject rejects login with no fallback. OAuth2 identity
+claims are built from an empty map: only the mapped `sub`, configured
+`email_claim`/`name_claim` (when present and non-empty), and claims explicitly
+listed in the binding's `extra_claims` are retained. Raw standard userinfo
+fields such as `email`, `email_verified`, `name`, `phone_number` or arbitrary
+claims are not forwarded unless explicitly configured, and mapped
+`sub`/`email`/`name` values take precedence over same-named extra claims.
+OAuth2 token exchange uses HTTP Basic first and only retries with
+`client_secret_post` when the token endpoint explicitly answers HTTP 400/401
+with `invalid_client`; the OAuth2 connection test is an authorization endpoint
+reachability check only.
 LDAP uses `subject_attribute` and falls back to the directory entry DN when the
 attribute is absent (moving or renaming an entry then changes the subject).
 Settings, providers and bindings each carry a monotonic
@@ -7465,8 +7472,12 @@ PingWAF: account lockout policies remain owned by the LDAP/AD directory itself,
 and PingWAF applies per-IP rate limiting to `/auth-center/login` plus a short
 failure delay. Login usernames and passwords are bounded (256/1024 bytes),
 LDAP filters are bounded to 1024 bytes after escaping, directory attributes and
-claims have size/count limits, and LDAP connect/bind/search/whole-login
-operations have explicit timeouts. There is no master-secret rotation endpoint yet; manually
+claims have size/count limits, and LDAP searches are read as a stream with local
+entry-count and per-entry/total response byte caps instead of materializing all
+returned entries; LDAP connection establishment (including DNS resolution and
+all address attempts) has a 10-second total deadline, individual bind/search
+operations are bounded by 10 seconds, and the whole credential login including
+connect, service bind, search, user bind and unbind is bounded by 30 seconds. There is no master-secret rotation endpoint yet; manually
 rotating the master secret changes every derived downstream client secret at
 once, so all consumers must be updated together.
 
@@ -7502,13 +7513,20 @@ only.
 ### POST /auth-center/providers
 
 Create a provider. Requires `name` (trimmed, 1-128 characters, unique; the
-reserved unified-auth name is rejected), `kind` (currently `oidc`) and `config`
-validated by the plugin. OIDC config accepts `issuer` (required, https unless
-explicitly allowed), `allow_private_network` (default false) and
+reserved unified-auth name is rejected), `kind` (`oidc`, `oauth2` or `ldap`)
+and `config` validated by the plugin. OIDC config accepts `issuer` (required,
+https unless explicitly allowed), `allow_private_network` (default false) and
 `allow_insecure_http` (default false; requires private-network opt-in; permits
 non-loopback HTTP endpoints when enabled, subject to the private-network and
 special-address policy); private or link-local targets are rejected unless
-explicitly allowed.
+explicitly allowed. OAuth2 config accepts `authorization_endpoint`,
+`token_endpoint`, `userinfo_endpoint`, optional `issuer`,
+`allow_private_network` and `allow_insecure_http` with the same URL/network
+policy. LDAP config accepts `url` (`ldaps://`, or `ldap://` with `start_tls` or
+explicit `allow_insecure_ldap`), `base_dn`, `user_filter` (must contain
+`{username}`), optional attribute mappings
+(`subject_attribute`/`email_attribute`/`name_attribute`/`group_attribute`),
+`start_tls`, `allow_private_network` and `allow_insecure_ldap`.
 
 ### GET /auth-center/providers/{provider_id}
 

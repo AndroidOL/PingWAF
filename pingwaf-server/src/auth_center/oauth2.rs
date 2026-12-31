@@ -409,15 +409,16 @@ impl AuthProviderPlugin for OAuth2Plugin {
         let allow_private =
             provider["allow_private_network"].as_bool().unwrap_or(false);
         let http = http_client(allow_private)?;
-        let form = vec![
+        let base_form = vec![
             ("grant_type", "authorization_code"),
             ("code", ctx.code),
             ("redirect_uri", ctx.redirect_uri),
-            ("client_id", client_id),
             ("code_verifier", ctx.pkce_verifier),
         ];
         let response =
             if client_secret.is_empty() {
+                let mut form = base_form.clone();
+                form.push(("client_id", client_id));
                 http.post(token_endpoint)
                     .form(&form)
                     .send()
@@ -427,7 +428,7 @@ impl AuthProviderPlugin for OAuth2Plugin {
                 let basic = http
                     .post(token_endpoint)
                     .basic_auth(client_id, Some(client_secret))
-                    .form(&form)
+                    .form(&base_form)
                     .send()
                     .await
                     .map_err(|_| "OAuth2 token request failed".to_string())?;
@@ -455,7 +456,8 @@ impl AuthProviderPlugin for OAuth2Plugin {
                             error_code.as_deref(),
                         ));
                     }
-                    let mut form = form.clone();
+                    let mut form = base_form.clone();
+                    form.push(("client_id", client_id));
                     form.push(("client_secret", client_secret));
                     http.post(token_endpoint).form(&form).send().await.map_err(
                         |_| "OAuth2 token request failed".to_string(),
@@ -1026,6 +1028,122 @@ mod tests {
         assert_eq!(identity.claims["groups"], json!(["staff"]));
         assert!(!identity.claims.contains_key("email_verified"));
         assert!(!identity.claims.contains_key("phone_number"));
+    }
+
+    #[tokio::test]
+    async fn basic_client_auth_omits_client_id_and_fallback_includes_both_credentials(
+    ) {
+        use std::collections::HashMap;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+
+        use axum::extract::Form;
+        use axum::http::{header, HeaderMap, StatusCode};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let forms = Arc::new(Mutex::new(Vec::<(
+            Option<String>,
+            HashMap<String, String>,
+        )>::new()));
+        let calls_handler = calls.clone();
+        let forms_handler = forms.clone();
+        let app = Router::new().route(
+            "/token",
+            post(
+                move |headers: HeaderMap,
+                      Form(form): Form<HashMap<String, String>>| {
+                    let calls = calls_handler.clone();
+                    let forms = forms_handler.clone();
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_string);
+                        forms.lock().unwrap().push((auth, form.clone()));
+                        let attempt =
+                            calls.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({"error": "invalid_client"})),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({"access_token": "token"})),
+                        )
+                    }
+                },
+            ),
+        );
+        let app = app.route(
+            "/userinfo",
+            get(|| async { Json(json!({"sub": "alice"})) }),
+        );
+        let base = spawn_oauth2_unit_stub(app).await;
+        let provider = json!({
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "userinfo_endpoint": format!("{base}/userinfo"),
+            "allow_private_network": true,
+            "allow_insecure_http": true,
+        });
+        let binding = json!({
+            "client_id": "client",
+            "scopes": ["openid"],
+            "subject_claim": "sub",
+            "email_claim": "email",
+            "name_claim": "name",
+            "extra_claims": [],
+        });
+        let secrets = BTreeMap::from([(
+            "client_secret".to_string(),
+            "secret".to_string(),
+        )]);
+        let ctx = LoginCallbackContext {
+            code: "code",
+            redirect_uri: "https://cb.example.com/callback",
+            nonce: "nonce",
+            pkce_verifier: "verifier",
+        };
+        let identity = plugin()
+            .complete_login(&provider, &binding, &secrets, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(identity.subject, "alice");
+        let recorded = forms.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        let expected_auth =
+            format!("Basic {}", STANDARD.encode("client:secret"));
+        assert_eq!(
+            recorded[0].0.as_deref(),
+            Some(expected_auth.as_str()),
+            "first request must use HTTP Basic auth"
+        );
+        assert!(!recorded[0].1.contains_key("client_id"));
+        assert!(!recorded[0].1.contains_key("client_secret"));
+        assert_eq!(
+            recorded[0].1.get("code_verifier").map(String::as_str),
+            Some("verifier")
+        );
+        assert_eq!(
+            recorded[1].0, None,
+            "fallback must switch to client_secret_post"
+        );
+        assert_eq!(
+            recorded[1].1.get("client_id").map(String::as_str),
+            Some("client")
+        );
+        assert_eq!(
+            recorded[1].1.get("client_secret").map(String::as_str),
+            Some("secret")
+        );
     }
 
     #[test]

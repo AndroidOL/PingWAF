@@ -34,6 +34,10 @@ const MAX_FILTER_BYTES: usize = 1024;
 const MAX_ATTR_VALUE_BYTES: usize = 1024;
 const MAX_GROUP_VALUES: usize = 64;
 const MAX_CLAIMS_BYTES: usize = 16 * 1024;
+// ldap3 0.12.1 has no public per-PDU / read-buffer limit on its BER codec:
+// `stream.next()` yields a fully decoded ResultEntry before these checks run.
+// They bound accepted entry count and post-decode processing/retention, not
+// the peak memory ldap3 may allocate for one oversized LDAP message PDU.
 const MAX_SEARCH_ENTRY_BYTES: usize = 128 * 1024;
 const MAX_SEARCH_TOTAL_BYTES: usize = 256 * 1024;
 const MAX_LDAP_TAG_DEPTH: usize = 32;
@@ -248,6 +252,10 @@ impl LdapPlugin {
         binding: &Value,
         secrets: &BTreeMap<String, String>,
     ) -> Result<(), CredentialAuthError> {
+        // Empty bind_dn performs an anonymous bind; the user is then located
+        // via user_filter search before binding as the returned entry DN.
+        // This is not a direct-bind DN-template flow (the directory must allow
+        // anonymous search when no service account is configured).
         let bind_dn = binding["bind_dn"].as_str().unwrap_or_default();
         let bind_password = secrets
             .get("bind_password")
@@ -722,6 +730,8 @@ async fn search_single_user_entry(
 }
 
 fn ldap_entry_size(entry: &ResultEntry) -> usize {
+    // Post-decode check only: the BER message has already been allocated as a
+    // ResultEntry by ldap3 before this function is called.
     ldap_structure_size(&entry.0, 0)
 }
 

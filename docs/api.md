@@ -7425,12 +7425,21 @@ listed in the binding's `extra_claims` are retained. Raw standard userinfo
 fields such as `email`, `email_verified`, `name`, `phone_number` or arbitrary
 claims are not forwarded unless explicitly configured, and mapped
 `sub`/`email`/`name` values take precedence over same-named extra claims.
-OAuth2 token exchange uses HTTP Basic first and only retries with
+OAuth2 token exchange uses HTTP Basic first (client credentials only in the
+`Authorization` header; the form body omits `client_id`) and only retries with
 `client_secret_post` when the token endpoint explicitly answers HTTP 400/401
-with `invalid_client`; the OAuth2 connection test is an authorization endpoint
+with `invalid_client`; the fallback form carries both `client_id` and
+`client_secret`. The OAuth2 connection test is an authorization endpoint
 reachability check only.
 LDAP uses `subject_attribute` and falls back to the directory entry DN when the
 attribute is absent (moving or renaming an entry then changes the subject).
+Credential login always searches for the user entry before binding as that
+entry: with `bind_dn` configured it first binds as that service account (using
+`bind_password`) and searches; with `bind_dn` empty it performs an anonymous
+bind and searches under `base_dn`, so the directory must allow anonymous search
+in that mode. Direct-bind DN templates that skip the search are not implemented;
+deployments that disallow anonymous search must configure a service-account
+binding.
 Settings, providers and bindings each carry a monotonic
 configuration version. A login flow records the versions captured at authorize
 time and is claimed atomically for processing by a single callback; before
@@ -7472,12 +7481,16 @@ PingWAF: account lockout policies remain owned by the LDAP/AD directory itself,
 and PingWAF applies per-IP rate limiting to `/auth-center/login` plus a short
 failure delay. Login usernames and passwords are bounded (256/1024 bytes),
 LDAP filters are bounded to 1024 bytes after escaping, directory attributes and
-claims have size/count limits, and LDAP searches are read as a stream with local
-entry-count and per-entry/total response byte caps instead of materializing all
-returned entries; LDAP connection establishment (including DNS resolution and
-all address attempts) has a 10-second total deadline, individual bind/search
-operations are bounded by 10 seconds, and the whole credential login including
-connect, service bind, search, user bind and unbind is bounded by 30 seconds. There is no master-secret rotation endpoint yet; manually
+claims have size/count limits, and LDAP searches are consumed as a stream with
+local entry-count and per-entry/total response byte caps rather than collecting
+all returned entries. These caps are enforced on decoded `ResultEntry` values
+after ldap3's BER decode; `ldap3` 0.12.1 has no public per-PDU read limit, so
+they bound accepted entry count and post-decode processing/retention but do not
+guarantee peak memory for a single oversized LDAP message. LDAP connection
+establishment (including DNS resolution and all address attempts) has a
+10-second total deadline, individual bind/search operations are bounded by
+10 seconds, and the whole credential login including connect, service bind,
+search, user bind and unbind is bounded by 30 seconds. There is no master-secret rotation endpoint yet; manually
 rotating the master secret changes every derived downstream client secret at
 once, so all consumers must be updated together.
 
@@ -7571,7 +7584,10 @@ and each site may have only one binding. `config` is validated by the provider
 plugin: OIDC accepts `client_id`, optional `scopes` and `extra_claims`; OAuth2
 accepts `client_id`, optional `scopes`, `subject_claim`/`email_claim`/`name_claim`
 and `extra_claims`; LDAP accepts optional `bind_dn`, `scopes` and
-`extra_claims`. `secrets` accepts declared fields such as `client_secret` or
+`extra_claims`. For LDAP, `bind_dn` is an optional service account used before
+the user search; when omitted the login uses anonymous search and therefore
+requires the directory to permit anonymous search (no direct-bind template is
+supported). `secrets` accepts declared fields such as `client_secret` or
 LDAP `bind_password` (max 1024 characters); unknown fields are rejected. Duplicate provider/consumer
 targets answer `400`; an already-bound site answers `409 conflict`; an enabled
 binding requires an enabled provider (otherwise `400`).

@@ -1,12 +1,21 @@
 //! Built-in OAuth2 provider plugin.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
+use oauth2::basic::{
+    BasicClient, BasicErrorResponse, BasicTokenResponse, BasicTokenType,
+};
+use oauth2::{
+    AsyncHttpClient, AuthType, AuthUrl, AuthorizationCode, ClientId,
+    ClientSecret, CsrfToken, HttpRequest, HttpResponse, PkceCodeChallenge,
+    PkceCodeVerifier, RedirectUrl, RequestTokenError, Scope, TokenResponse,
+    TokenUrl,
+};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use super::{
     AuthProviderPlugin, ExternalIdentity, LoginCallbackContext, LoginStart,
@@ -346,44 +355,28 @@ impl AuthProviderPlugin for OAuth2Plugin {
         let provider = Self::parse_provider_config(provider_config)?;
         Self::validate_secrets(secrets)?;
         let binding = Self::parse_binding_config(binding_config)?;
-        let mut url = url::Url::parse(
-            provider["authorization_endpoint"]
-                .as_str()
-                .unwrap_or_default(),
-        )
-        .map_err(|_| "Invalid OAuth2 authorization endpoint".to_string())?;
-        let verifier = random_url_token(32);
-        let challenge =
-            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let scopes = binding["scopes"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .unwrap_or_default();
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs
-                .append_pair("response_type", "code")
-                .append_pair(
-                    "client_id",
-                    binding["client_id"].as_str().unwrap_or_default(),
-                )
-                .append_pair("redirect_uri", ctx.redirect_uri)
-                .append_pair("state", ctx.state)
-                .append_pair("code_challenge", &challenge)
-                .append_pair("code_challenge_method", "S256");
-            if !scopes.is_empty() {
-                pairs.append_pair("scope", &scopes);
+        let client = build_oauth2_client(
+            &provider,
+            &binding,
+            None,
+            ctx.redirect_uri,
+            AuthType::BasicAuth,
+        )?;
+        let (pkce_challenge, pkce_verifier) =
+            PkceCodeChallenge::new_random_sha256();
+        let mut auth_request = client
+            .authorize_url(|| CsrfToken::new(ctx.state.to_string()))
+            .set_pkce_challenge(pkce_challenge);
+        if let Some(scopes) = binding["scopes"].as_array() {
+            for scope in scopes.iter().filter_map(Value::as_str) {
+                auth_request =
+                    auth_request.add_scope(Scope::new(scope.to_string()));
             }
         }
+        let (auth_url, _csrf) = auth_request.url();
         Ok(LoginStart {
-            redirect_url: url.to_string(),
-            pkce_verifier: Some(verifier),
+            redirect_url: auth_url.to_string(),
+            pkce_verifier: Some(pkce_verifier.secret().to_string()),
         })
     }
 
@@ -397,88 +390,59 @@ impl AuthProviderPlugin for OAuth2Plugin {
         let provider = Self::parse_provider_config(provider_config)?;
         Self::validate_secrets(secrets)?;
         let binding = Self::parse_binding_config(binding_config)?;
-        let client_id = binding["client_id"].as_str().unwrap_or_default();
         let client_secret = secrets
             .get("client_secret")
             .map(String::as_str)
-            .unwrap_or_default();
-        let token_endpoint =
-            provider["token_endpoint"].as_str().unwrap_or_default();
+            .filter(|secret| !secret.is_empty());
         let userinfo_endpoint =
             provider["userinfo_endpoint"].as_str().unwrap_or_default();
         let allow_private =
             provider["allow_private_network"].as_bool().unwrap_or(false);
         let http = http_client(allow_private)?;
-        let base_form = vec![
-            ("grant_type", "authorization_code"),
-            ("code", ctx.code),
-            ("redirect_uri", ctx.redirect_uri),
-            ("code_verifier", ctx.pkce_verifier),
-        ];
-        let response =
-            if client_secret.is_empty() {
-                let mut form = base_form.clone();
-                form.push(("client_id", client_id));
-                http.post(token_endpoint)
-                    .form(&form)
-                    .send()
-                    .await
-                    .map_err(|_| "OAuth2 token request failed".to_string())?
-            } else {
-                let basic = http
-                    .post(token_endpoint)
-                    .basic_auth(client_id, Some(client_secret))
-                    .form(&base_form)
-                    .send()
-                    .await
-                    .map_err(|_| "OAuth2 token request failed".to_string())?;
-                if basic.status().is_success() {
-                    basic
+        let oauth_http = PolicyHttpClient::new(http.clone());
+        let client = build_oauth2_client(
+            &provider,
+            &binding,
+            client_secret,
+            ctx.redirect_uri,
+            AuthType::BasicAuth,
+        )?;
+        let token_result =
+            exchange_oauth2_code(&client, &oauth_http, ctx).await;
+        let token = match token_result {
+            Ok(token) => token,
+            Err(error) => {
+                let status = oauth_http.last_status();
+                if client_secret.is_some()
+                    && is_invalid_client_error(&error, status)
+                {
+                    let fallback_client = build_oauth2_client(
+                        &provider,
+                        &binding,
+                        client_secret,
+                        ctx.redirect_uri,
+                        AuthType::RequestBody,
+                    )?;
+                    exchange_oauth2_code(&fallback_client, &oauth_http, ctx)
+                        .await
+                        .map_err(|retry_error| {
+                            oauth2_token_error(
+                                &retry_error,
+                                oauth_http.last_status(),
+                            )
+                        })?
                 } else {
-                    let status = basic.status();
-                    let bytes = limited_body(basic).await.map_err(|_| {
-                        "OAuth2 token response is invalid".to_string()
-                    })?;
-                    let error_code = serde_json::from_slice::<Value>(&bytes)
-                        .ok()
-                        .and_then(|value| {
-                            value
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                        });
-                    if !allows_client_secret_post_fallback(
-                        status,
-                        error_code.as_deref(),
-                    ) {
-                        return Err(token_http_error(
-                            status,
-                            error_code.as_deref(),
-                        ));
-                    }
-                    let mut form = base_form.clone();
-                    form.push(("client_id", client_id));
-                    form.push(("client_secret", client_secret));
-                    http.post(token_endpoint).form(&form).send().await.map_err(
-                        |_| "OAuth2 token request failed".to_string(),
-                    )?
+                    return Err(oauth2_token_error(&error, status));
                 }
-            };
-        if !response.status().is_success() {
-            return Err(token_http_error(response.status(), None));
+            },
+        };
+        if token.token_type() != &BasicTokenType::Bearer {
+            return Err(format!(
+                "OAuth2 token response has unsupported token_type: {}",
+                token.token_type().as_ref()
+            ));
         }
-        let token_bytes = limited_body(response)
-            .await
-            .map_err(|_| "OAuth2 token response is invalid".to_string())?;
-        let token_json: Value = serde_json::from_slice(&token_bytes)
-            .map_err(|_| "OAuth2 token response is not JSON".to_string())?;
-        let access_token = token_json
-            .get("access_token")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                "OAuth2 token response has no access_token".to_string()
-            })?;
+        let access_token = token.access_token().secret();
         let response = http
             .get(userinfo_endpoint)
             .bearer_auth(access_token)
@@ -530,6 +494,232 @@ impl AuthProviderPlugin for OAuth2Plugin {
             name,
             claims,
         })
+    }
+}
+
+type OAuth2Client = BasicClient<
+    oauth2::EndpointSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointSet,
+>;
+
+#[derive(Debug)]
+struct OAuth2HttpError(String);
+
+impl std::fmt::Display for OAuth2HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OAuth2HttpError {}
+
+struct PolicyHttpClient {
+    client: reqwest::Client,
+    last_status: Arc<Mutex<Option<reqwest::StatusCode>>>,
+}
+
+impl PolicyHttpClient {
+    fn new(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            last_status: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn last_status(&self) -> Option<reqwest::StatusCode> {
+        *self
+            .last_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_last_status(&self, status: Option<reqwest::StatusCode>) {
+        *self
+            .last_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = status;
+    }
+
+    async fn execute(
+        &self,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, OAuth2HttpError> {
+        self.set_last_status(None);
+        let method =
+            reqwest::Method::from_bytes(request.method().as_str().as_bytes())
+                .map_err(|_| {
+                OAuth2HttpError("OAuth2 request method invalid".into())
+            })?;
+        let url =
+            reqwest::Url::parse(&request.uri().to_string()).map_err(|_| {
+                OAuth2HttpError("OAuth2 request URL invalid".into())
+            })?;
+        let mut builder = self.client.request(method, url);
+        for (name, value) in request.headers() {
+            let header_name = reqwest::header::HeaderName::from_bytes(
+                name.as_str().as_bytes(),
+            )
+            .map_err(|_| {
+                OAuth2HttpError("OAuth2 request header invalid".into())
+            })?;
+            let header_value =
+                reqwest::header::HeaderValue::from_bytes(value.as_bytes())
+                    .map_err(|_| {
+                        OAuth2HttpError("OAuth2 request header invalid".into())
+                    })?;
+            builder = builder.header(header_name, header_value);
+        }
+        let response =
+            builder
+                .body(request.into_body())
+                .send()
+                .await
+                .map_err(|err| {
+                    OAuth2HttpError(format!("OAuth2 request failed: {err}"))
+                })?;
+        let status = response.status();
+        self.set_last_status(Some(status));
+        let mut headers = oauth2::http::HeaderMap::new();
+        for (name, value) in response.headers() {
+            let header_name =
+                oauth2::http::HeaderName::from_bytes(name.as_str().as_bytes())
+                    .map_err(|_| {
+                        OAuth2HttpError("OAuth2 response header invalid".into())
+                    })?;
+            let header_value =
+                oauth2::http::HeaderValue::from_bytes(value.as_bytes())
+                    .map_err(|_| {
+                        OAuth2HttpError("OAuth2 response header invalid".into())
+                    })?;
+            headers.append(header_name, header_value);
+        }
+        let body = limited_oauth_response_body(response).await?;
+        let mut output = HttpResponse::new(body);
+        *output.status_mut() =
+            oauth2::http::StatusCode::from_u16(status.as_u16()).map_err(
+                |_| OAuth2HttpError("OAuth2 response status invalid".into()),
+            )?;
+        *output.headers_mut() = headers;
+        Ok(output)
+    }
+}
+
+impl<'c> AsyncHttpClient<'c> for PolicyHttpClient {
+    type Error = OAuth2HttpError;
+    type Future = Pin<
+        Box<dyn Future<Output = Result<HttpResponse, Self::Error>> + Send + 'c>,
+    >;
+
+    fn call(&'c self, request: HttpRequest) -> Self::Future {
+        Box::pin(async move { self.execute(request).await })
+    }
+}
+
+async fn limited_oauth_response_body(
+    mut response: reqwest::Response,
+) -> Result<Vec<u8>, OAuth2HttpError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        OAuth2HttpError(format!("OAuth2 response read failed: {err}"))
+    })? {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(OAuth2HttpError("OAuth2 response is too large".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn build_oauth2_client(
+    provider: &Value,
+    binding: &Value,
+    client_secret: Option<&str>,
+    redirect_uri: &str,
+    auth_type: AuthType,
+) -> Result<OAuth2Client, String> {
+    let authorization_endpoint = provider["authorization_endpoint"]
+        .as_str()
+        .unwrap_or_default();
+    let token_endpoint =
+        provider["token_endpoint"].as_str().unwrap_or_default();
+    let client_id = binding["client_id"].as_str().unwrap_or_default();
+    let auth_url = AuthUrl::new(authorization_endpoint.to_string())
+        .map_err(|_| "Invalid OAuth2 authorization endpoint".to_string())?;
+    let token_url = TokenUrl::new(token_endpoint.to_string())
+        .map_err(|_| "Invalid OAuth2 token endpoint".to_string())?;
+    let redirect_url = RedirectUrl::new(redirect_uri.to_string())
+        .map_err(|_| "Invalid OAuth2 redirect URI".to_string())?;
+    let client = BasicClient::new(ClientId::new(client_id.to_string()))
+        .set_auth_uri(auth_url)
+        .set_token_uri(token_url)
+        .set_redirect_uri(redirect_url)
+        .set_auth_type(auth_type);
+    let client = match client_secret.filter(|secret| !secret.is_empty()) {
+        Some(secret) => {
+            client.set_client_secret(ClientSecret::new(secret.to_string()))
+        },
+        None => client,
+    };
+    Ok(client)
+}
+
+async fn exchange_oauth2_code(
+    client: &OAuth2Client,
+    http: &PolicyHttpClient,
+    ctx: &LoginCallbackContext<'_>,
+) -> Result<
+    BasicTokenResponse,
+    RequestTokenError<OAuth2HttpError, BasicErrorResponse>,
+> {
+    client
+        .exchange_code(AuthorizationCode::new(ctx.code.to_string()))
+        .set_pkce_verifier(PkceCodeVerifier::new(ctx.pkce_verifier.to_string()))
+        .request_async(http)
+        .await
+}
+
+fn is_invalid_client_error(
+    error: &RequestTokenError<OAuth2HttpError, BasicErrorResponse>,
+    status: Option<reqwest::StatusCode>,
+) -> bool {
+    let Some(status) = status else {
+        return false;
+    };
+    let error_code = match error {
+        RequestTokenError::ServerResponse(response) => {
+            Some(response.error().as_ref())
+        },
+        _ => None,
+    };
+    allows_client_secret_post_fallback(status, error_code)
+}
+
+fn oauth2_token_error(
+    error: &RequestTokenError<OAuth2HttpError, BasicErrorResponse>,
+    status: Option<reqwest::StatusCode>,
+) -> String {
+    match error {
+        RequestTokenError::ServerResponse(response) => {
+            let code = response.error().as_ref();
+            match status {
+                Some(status) => token_http_error(status, Some(code)),
+                None => {
+                    format!("OAuth2 token endpoint returned an error ({code})")
+                },
+            }
+        },
+        RequestTokenError::Request(err) => {
+            format!("OAuth2 token request failed: {err}")
+        },
+        RequestTokenError::Parse(err, _) => {
+            format!("OAuth2 token response is invalid: {err}")
+        },
+        RequestTokenError::Other(message) => {
+            format!("OAuth2 token request failed: {message}")
+        },
     }
 }
 
@@ -595,11 +785,6 @@ fn claim_string(claims: &Map<String, Value>, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
-}
-
-fn random_url_token(bytes: usize) -> String {
-    let data: Vec<u8> = (0..bytes).map(|_| rand::random::<u8>()).collect();
-    URL_SAFE_NO_PAD.encode(data)
 }
 
 fn reject_unknown_keys(
@@ -873,7 +1058,13 @@ mod tests {
             .route(
                 "/token",
                 post(|| async {
-                    (StatusCode::OK, Json(json!({"access_token": "token"})))
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "access_token": "token",
+                            "token_type": "Bearer"
+                        })),
+                    )
                 }),
             )
             .route(
@@ -902,7 +1093,13 @@ mod tests {
             .route(
                 "/token",
                 post(|| async {
-                    (StatusCode::OK, Json(json!({"access_token": "token"})))
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "access_token": "token",
+                            "token_type": "Bearer"
+                        })),
+                    )
                 }),
             )
             .route(
@@ -972,7 +1169,13 @@ mod tests {
             .route(
                 "/token",
                 post(|| async {
-                    (StatusCode::OK, Json(json!({"access_token": "token"})))
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "access_token": "token",
+                            "token_type": "Bearer"
+                        })),
+                    )
                 }),
             )
             .route(
@@ -1076,7 +1279,10 @@ mod tests {
                         }
                         (
                             StatusCode::OK,
-                            Json(json!({"access_token": "token"})),
+                            Json(json!({
+                                "access_token": "token",
+                                "token_type": "Bearer"
+                            })),
                         )
                     }
                 },
@@ -1094,8 +1300,10 @@ mod tests {
             "allow_private_network": true,
             "allow_insecure_http": true,
         });
+        let client_id = "client +:% 客户";
+        let client_secret = "secret +:% 密码";
         let binding = json!({
-            "client_id": "client",
+            "client_id": client_id,
             "scopes": ["openid"],
             "subject_claim": "sub",
             "email_claim": "email",
@@ -1104,7 +1312,7 @@ mod tests {
         });
         let secrets = BTreeMap::from([(
             "client_secret".to_string(),
-            "secret".to_string(),
+            client_secret.to_string(),
         )]);
         let ctx = LoginCallbackContext {
             code: "code",
@@ -1119,8 +1327,17 @@ mod tests {
         assert_eq!(identity.subject, "alice");
         let recorded = forms.lock().unwrap().clone();
         assert_eq!(recorded.len(), 2);
-        let expected_auth =
-            format!("Basic {}", STANDARD.encode("client:secret"));
+        let encode_form = |value: &str| -> String {
+            url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+        };
+        let expected_auth = format!(
+            "Basic {}",
+            STANDARD.encode(format!(
+                "{}:{}",
+                encode_form(client_id),
+                encode_form(client_secret)
+            ))
+        );
         assert_eq!(
             recorded[0].0.as_deref(),
             Some(expected_auth.as_str()),
@@ -1138,12 +1355,93 @@ mod tests {
         );
         assert_eq!(
             recorded[1].1.get("client_id").map(String::as_str),
-            Some("client")
+            Some(client_id)
         );
         assert_eq!(
             recorded[1].1.get("client_secret").map(String::as_str),
-            Some("secret")
+            Some(client_secret)
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_token_response_is_rejected() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let app = Router::new().route(
+            "/token",
+            post(|| async {
+                let blob = "x".repeat(1_100_000);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "access_token": blob,
+                        "token_type": "Bearer"
+                    })),
+                )
+            }),
+        );
+        let base = spawn_oauth2_unit_stub(app).await;
+        let err = oauth2_complete(&base).await.unwrap_err();
+        assert!(
+            err.contains("too large") || err.contains("token request"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_type_must_be_bearer_case_insensitively_and_present() {
+        use axum::extract::State as AxumState;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        for (token_type, expected_ok) in [
+            (Some("Bearer"), true),
+            (Some("bearer"), true),
+            (Some("MAC"), false),
+            (None, false),
+        ] {
+            let token_type = token_type.map(str::to_string);
+            let app = Router::new()
+                .route(
+                    "/token",
+                    post(
+                        move |AxumState(token_type): AxumState<
+                            Option<String>,
+                        >| async move {
+                            let mut body = json!({"access_token": "token"});
+                            if let Some(token_type) = token_type {
+                                body["token_type"] = json!(token_type);
+                            }
+                            (StatusCode::OK, Json(body))
+                        },
+                    ),
+                )
+                .with_state(token_type.clone())
+                .route(
+                    "/userinfo",
+                    axum::routing::get(|| async {
+                        Json(json!({"sub": "alice"}))
+                    }),
+                );
+            let base = spawn_oauth2_unit_stub(app).await;
+            let result = oauth2_complete(&base).await;
+            if expected_ok {
+                let identity = result.unwrap_or_else(|err| {
+                    panic!("token_type {token_type:?} rejected: {err}")
+                });
+                assert_eq!(identity.subject, "alice");
+            } else {
+                let err = result.expect_err("unsupported token_type accepted");
+                assert!(
+                    err.contains("token_type")
+                        || err.contains("token response"),
+                    "unexpected error for {token_type:?}: {err}"
+                );
+            }
+        }
     }
 
     #[test]

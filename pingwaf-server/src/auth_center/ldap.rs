@@ -1084,6 +1084,56 @@ mod tests {
         assert!(ldap_structure_size(&nested, 0) > MAX_SEARCH_ENTRY_BYTES);
     }
 
+    #[tokio::test]
+    async fn ldaps_rejects_untrusted_server_certificate() {
+        use std::sync::Arc;
+
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::TlsAcceptor;
+
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+                .unwrap();
+        let cert_der = certified.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.clone().install_default();
+        let provider = Arc::new(provider);
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            acceptor.accept(stream).await.is_err()
+        });
+        let provider_config = json!({
+            "url": format!("ldaps://127.0.0.1:{port}"),
+            "base_dn": "ou=people,dc=example,dc=com",
+            "user_filter": "(uid={username})",
+            "allow_private_network": true,
+        });
+        let result = LdapPlugin::connect(&provider_config).await;
+        let err = result.expect_err("untrusted LDAPS certificate accepted");
+        assert!(
+            err.contains("LDAP connection failed"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            server.await.unwrap(),
+            "server must observe rejected TLS handshake"
+        );
+    }
+
     #[test]
     fn ldap_plugin_uses_credential_form_mode() {
         assert_eq!(plugin().login_mode(), LoginMode::CredentialsForm);

@@ -68,6 +68,7 @@ prost-types = { workspace = true }
 # already maps to rustls, so no OpenSSL is pulled in.
 reqwest = { workspace = true, features = ["stream", "form"] }
 ldap3 = { workspace = true }
+oauth2 = { workspace = true }
 rust-embed = { version = "8.12.0", features = ["mime-guess"], default-features = false }
 sea-orm = { workspace = true }
 sea-orm-migration = { workspace = true }

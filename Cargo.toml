@@ -566,6 +566,10 @@ tokio-stream = { version = "0.1", features = ["net"] }
 # of the process already uses; this is the tokio adapter for it.
 tokio-rustls = "0.26.6"
 ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-ring"] }
+# OAuth2 protocol primitives (authorization URL, PKCE, token exchange, client
+# auth). Disable the default reqwest 0.12 backend so requests stay on the
+# shared net_policy reqwest 0.13 client.
+oauth2 = { version = "5.0.0", default-features = false }
 # tonic-build 0.14 dropped its prost code generator (`configure()` /
 # `compile_protos()`); that half now lives in `tonic-prost-build`, which must be
 # kept on the same version as `tonic` so the generated stubs match the runtime.

@@ -62,7 +62,10 @@ async fn oauth2_token(
     }
     (
         StatusCode::OK,
-        Json(json!({"access_token": "oauth2-access"})),
+        Json(json!({
+            "access_token": "oauth2-access",
+            "token_type": "Bearer"
+        })),
     )
 }
 

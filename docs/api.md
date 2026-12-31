@@ -7364,7 +7364,11 @@ authentication-center values then fail to decrypt until the original key is
 restored, so keep the key backed up and stable. Provider plugins are built in: `oidc` (OpenID Connect discovery/ID token),
 `oauth2` (authorization code + userinfo with configurable claim names) and
 `ldap` (credential form backed by bind/search against LDAPS or explicit
-`ldap://`/StartTLS). Outbound provider requests validate every
+`ldap://`/StartTLS). The OAuth2 plugin uses the Rust `oauth2` crate for
+authorization URL/PKCE construction, client authentication and token exchange
+with a custom async HTTP adapter over the shared `net_policy` reqwest client,
+so DNS validation/IP pinning, proxy disabling, redirect disabling and response
+size limits remain in force. Outbound provider requests validate every
 resolved address at connection time and pin the connection to it, so DNS
 rebinding cannot bypass the network policy. Even when `allow_private_network` is
 enabled, cloud metadata endpoints (including `169.254.169.254`,
@@ -7425,12 +7429,14 @@ listed in the binding's `extra_claims` are retained. Raw standard userinfo
 fields such as `email`, `email_verified`, `name`, `phone_number` or arbitrary
 claims are not forwarded unless explicitly configured, and mapped
 `sub`/`email`/`name` values take precedence over same-named extra claims.
-OAuth2 token exchange uses HTTP Basic first (client credentials only in the
-`Authorization` header; the form body omits `client_id`) and only retries with
-`client_secret_post` when the token endpoint explicitly answers HTTP 400/401
-with `invalid_client`; the fallback form carries both `client_id` and
-`client_secret`. The OAuth2 connection test is an authorization endpoint
-reachability check only.
+OAuth2 token exchange uses HTTP Basic first (RFC 6749 §2.3.1 form-urlencoded
+client credentials in the `Authorization` header; the form body omits
+`client_id`) and only retries with `client_secret_post` when the token endpoint
+explicitly answers HTTP 400/401 with `invalid_client`; the fallback form carries
+both `client_id` and `client_secret`. Token responses must include a
+`token_type` of `Bearer` (case-insensitive); missing, empty or other token types
+are rejected before calling userinfo. The OAuth2 connection test is an
+authorization endpoint reachability check only.
 LDAP uses `subject_attribute` and falls back to the directory entry DN when the
 attribute is absent (moving or renaming an entry then changes the subject).
 Credential login always searches for the user entry before binding as that

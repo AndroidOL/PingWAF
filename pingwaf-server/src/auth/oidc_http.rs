@@ -685,7 +685,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dns_policy_rejects_private_mixed_and_failed_resolution_before_network(
+    async fn dns_policy_rejects_private_mixed_special_and_failed_resolution_before_network(
     ) {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_handler = hits.clone();
@@ -738,6 +738,38 @@ mod tests {
             .unwrap_err();
         assert!(matches!(&err, OidcHttpError::Request(_)), "{err:?}");
         assert!(error_chain(&err).contains("private network"), "{err:?}");
+
+        let special_calls = Arc::new(AtomicUsize::new(0));
+        let special_calls_handler = special_calls.clone();
+        let special_lookup: crate::net_policy::TestLookupFn =
+            Arc::new(move |_| {
+                special_calls_handler.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![std::net::SocketAddr::from((
+                    [169, 254, 169, 254],
+                    443,
+                ))])
+            });
+        let special_client = OidcHttpClient::with_lookup_for_test(
+            policy,
+            Duration::from_secs(2),
+            special_lookup,
+        )
+        .unwrap();
+        let err = special_client
+            .call(get_request(format!("http://special.test:{port}/probe")))
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, OidcHttpError::Request(_)), "{err:?}");
+        let chain = error_chain(&err);
+        assert!(
+            chain.contains("link-local") || chain.contains("special"),
+            "{err:?}"
+        );
+        assert_eq!(
+            special_calls.load(Ordering::SeqCst),
+            1,
+            "special-use DNS answers must be rejected without retrying"
+        );
 
         let failure_lookup: crate::net_policy::TestLookupFn =
             Arc::new(|_| Err("simulated DNS failure".into()));

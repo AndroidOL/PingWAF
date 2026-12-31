@@ -542,6 +542,13 @@ mod tests {
         );
         // One private answer rejects the whole resolution, even beside a
         // public address.
+        let public_only = ["93.184.216.34:443".parse::<SocketAddr>().unwrap()];
+        assert!(validate_resolved_addrs(
+            "idp.example.com",
+            &public_only,
+            false
+        )
+        .is_ok());
         let mixed = [
             "93.184.216.34:443".parse::<SocketAddr>().unwrap(),
             "10.0.0.5:443".parse::<SocketAddr>().unwrap(),

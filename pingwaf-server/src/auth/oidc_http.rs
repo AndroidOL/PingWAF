@@ -89,8 +89,17 @@ pub(crate) fn raw_authority<'a>(raw: &'a str, scheme: &str) -> Option<&'a str> {
 /// True when the raw authority contains the Userinfo delimiter `@`, including
 /// empty-username forms (`https://@host`) where URL parsers expose no username
 /// or password.
-pub(crate) fn authority_has_userinfo(authority: &str) -> bool {
+fn authority_has_userinfo(authority: &str) -> bool {
     authority.contains('@')
+}
+
+/// True when the raw URL or parsed URL carries a Userinfo component,
+/// including the empty-username `https://@host` form that username/password
+/// getters alone do not report.
+pub(crate) fn url_has_userinfo(raw: &str, url: &Url) -> bool {
+    raw_authority(raw, url.scheme()).is_some_and(authority_has_userinfo)
+        || !url.username().is_empty()
+        || url.password().is_some()
 }
 
 /// True when the raw URL contains whitespace or control characters that URL
@@ -133,12 +142,10 @@ pub fn validate_endpoint_url(
             "OIDC {label} must use HTTPS (HTTP requires allow_insecure_http)"
         ));
     }
-    let authority = raw_authority(raw, url.scheme())
-        .ok_or_else(|| format!("OIDC {label} is not a valid URL"))?;
-    if authority_has_userinfo(authority)
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
+    if raw_authority(raw, url.scheme()).is_none() {
+        return Err(format!("OIDC {label} is not a valid URL"));
+    }
+    if url_has_userinfo(raw, &url) {
         return Err(format!("OIDC {label} must not include credentials"));
     }
     if url.fragment().is_some() {

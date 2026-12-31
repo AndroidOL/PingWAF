@@ -124,7 +124,7 @@ pub fn normalize_public_url(raw: &str) -> Result<String, String> {
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err("public_url must use http or https".to_string());
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if crate::auth::oidc_http::url_has_userinfo(&candidate, &url) {
         return Err("public_url must not include credentials".to_string());
     }
     let Some(host) = url.host_str() else {
@@ -164,11 +164,25 @@ mod tests {
             normalize_public_url("http://127.0.0.1:9082").unwrap(),
             "http://127.0.0.1:9082"
         );
+        assert_eq!(
+            normalize_public_url("http://localhost:9082").unwrap(),
+            "http://localhost:9082"
+        );
+        assert_eq!(
+            normalize_public_url("https://auth.pingwaf.local").unwrap(),
+            "https://auth.pingwaf.local"
+        );
         assert_eq!(normalize_public_url("  ").unwrap(), "");
         assert!(normalize_public_url("auth.pingwaf.local/path").is_err());
         assert!(normalize_public_url("ftp://auth.pingwaf.local").is_err());
         assert!(normalize_public_url("http://auth.pingwaf.local").is_err());
+        assert!(normalize_public_url("https://@auth.pingwaf.local").is_err());
+        assert!(normalize_public_url("http://@localhost:9082").is_err());
+        assert!(
+            normalize_public_url("https://user@auth.pingwaf.local").is_err()
+        );
         assert!(normalize_public_url("https://u:p@auth.pingwaf.local").is_err());
+        assert!(normalize_public_url("@auth.pingwaf.local").is_err());
     }
 
     #[test]

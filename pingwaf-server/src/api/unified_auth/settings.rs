@@ -295,7 +295,7 @@ pub(crate) fn validate_external_idp_issuer(raw: &str) -> Result<(), ApiError> {
                 .to_string(),
         ));
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if crate::auth::oidc_http::url_has_userinfo(issuer, &url) {
         return Err(ApiError::BadRequest(
             "the selected OIDC provider issuer must not include credentials"
                 .to_string(),
@@ -346,7 +346,7 @@ fn normalize_public_url(raw: &str) -> Result<String, ApiError> {
             "domain must use http or https".to_string(),
         ));
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if crate::auth::oidc_http::url_has_userinfo(&candidate, &url) {
         return Err(ApiError::BadRequest(
             "domain must not include credentials".to_string(),
         ));
@@ -838,10 +838,22 @@ mod tests {
             normalize_public_url("http://127.0.0.1:18080").unwrap(),
             "http://127.0.0.1:18080"
         );
+        assert_eq!(
+            normalize_public_url("https://sso.pingwaf.local").unwrap(),
+            "https://sso.pingwaf.local"
+        );
+        assert_eq!(
+            normalize_public_url("http://localhost:18080").unwrap(),
+            "http://localhost:18080"
+        );
         assert!(normalize_public_url("sso.pingwaf.local/path").is_err());
         assert!(normalize_public_url("ftp://sso.pingwaf.local").is_err());
         assert!(normalize_public_url("http://sso.pingwaf.local").is_err());
+        assert!(normalize_public_url("https://@sso.pingwaf.local").is_err());
+        assert!(normalize_public_url("http://@localhost:18080").is_err());
+        assert!(normalize_public_url("https://user@sso.pingwaf.local").is_err());
         assert!(normalize_public_url("https://u:p@sso.pingwaf.local").is_err());
+        assert!(normalize_public_url("@sso.pingwaf.local").is_err());
     }
 
     #[test]
@@ -851,11 +863,22 @@ mod tests {
         )
         .is_ok());
         assert!(validate_external_idp_issuer("http://127.0.0.1:18082").is_ok());
+        assert!(validate_external_idp_issuer("http://localhost:18082").is_ok());
         assert!(validate_external_idp_issuer("http://idp.example.com").is_err());
+        assert!(
+            validate_external_idp_issuer("https://@idp.example.com").is_err()
+        );
+        assert!(
+            validate_external_idp_issuer("http://@localhost:18082").is_err()
+        );
+        assert!(validate_external_idp_issuer("https://user@idp.example.com")
+            .is_err());
         assert!(validate_external_idp_issuer(
             "https://user:pass@idp.example.com"
         )
         .is_err());
+        assert!(validate_external_idp_issuer("https://%40@idp.example.com")
+            .is_err());
         assert!(validate_external_idp_issuer(
             "https://idp.example.com/tenant?realm=x"
         )

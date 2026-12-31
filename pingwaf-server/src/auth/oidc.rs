@@ -27,8 +27,7 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use super::oidc_http::{
-    authority_has_userinfo, raw_authority, OidcHttpClient, OidcHttpOperation,
-    OidcHttpPolicy,
+    url_has_userinfo, OidcHttpClient, OidcHttpOperation, OidcHttpPolicy,
 };
 use crate::models::console_oidc_provider;
 
@@ -342,8 +341,9 @@ fn validate_redirect_uri(raw: &str) -> Result<RedirectUrl, OidcError> {
             "OIDC redirect URI must use http or https".into(),
         ));
     }
-    let authority = raw_authority(raw, url.scheme())
-        .ok_or_else(|| OidcError("Invalid OIDC redirect URI".into()))?;
+    if super::oidc_http::raw_authority(raw, url.scheme()).is_none() {
+        return Err(OidcError("Invalid OIDC redirect URI".into()));
+    }
     let host = url
         .host_str()
         .ok_or_else(|| OidcError("Invalid OIDC redirect URI".into()))?;
@@ -353,10 +353,7 @@ fn validate_redirect_uri(raw: &str) -> Result<RedirectUrl, OidcError> {
                 .into(),
         ));
     }
-    if authority_has_userinfo(authority)
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
+    if url_has_userinfo(raw, &url) {
         return Err(OidcError(
             "OIDC redirect URI must not include credentials".into(),
         ));

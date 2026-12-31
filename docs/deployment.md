@@ -201,8 +201,9 @@ The systemd path solves the same problem a different way — the unit grants
 | `POSTGRES_BIND` | `127.0.0.1` | Host address the PostgreSQL port publishes on (`0.0.0.0` exposes it to the network) |
 | `POSTGRES_PORT` | `5432` | Host port for PostgreSQL |
 | `JWT_SECRET` | placeholder | JWT signing secret — leaving the placeholder is safe: a random secret is generated on first boot and persisted. When setting it, use 32 random bytes (`openssl rand -hex 32`); the server enforces a 16-character floor but a 32-byte random value is the recommended value |
-| `PINGWAF_SECRET_KEY` | unset (required for sealing) | Instance key that seals notification-channel secrets, the AI provider key and backup-target credentials at rest. **Set it to 32 random bytes** (`openssl rand -hex 32`); without it those fields are stored in clear text (only a warning is logged). For the auth center, creating or modifying a binding secret or platform signing material requires this key and fails closed when missing; legacy plaintext rows remain readable and are preserved (not automatically re-encrypted), so updating unrelated settings fields may still succeed while legacy plaintext material exists. The official installers generate it (`deploy/compose/install.sh` into `.env`; the host installer into `/etc/pingwaf/pingwaf.env`, mode `0600`). Back it up separately and read the rotation note in [`SECURITY.md`](../SECURITY.md#credentials-and-secrets) — there is no online rotation |
+| `PINGWAF_SECRET_KEY` | unset (required for sealing) | Instance key that seals notification-channel secrets, the AI provider key and backup-target credentials at rest. **Set it to 32 random bytes** (`openssl rand -hex 32`); without it those fields are stored in clear text (only a warning is logged). For the auth center, creating or modifying a binding secret or platform signing material requires this key and fails closed when missing; legacy plaintext rows remain readable and are preserved (not automatically re-encrypted), so updating unrelated settings fields may still succeed while legacy plaintext material exists. Console Auth Center login states also encrypt the PKCE verifier at rest with this key (AES-256-GCM + state-bound AAD); missing key or decryption failure fails closed and never falls back to plaintext. In-flight Console login states become unreadable after a key change (the user simply starts login again; states expire within 10 minutes). The official installers generate it (`deploy/compose/install.sh` into `.env`; the host installer into `/etc/pingwaf/pingwaf.env`, mode `0600`). Back it up separately and read the rotation note in [`SECURITY.md`](../SECURITY.md#credentials-and-secrets) — there is no online rotation |
 | `PINGWAF_AUTH_CENTER_ADDR` | `127.0.0.1:9082` | Loopback listener for the unified authentication platform's OIDC Provider facade and credential login page. Must be a loopback address; give each control-plane instance on the same host a distinct port. Keep the listener private and expose it only through a reverse proxy that forwards the platform `public_url` to it. |
+| `PINGWAF_CONSOLE_AUTH_CENTER_ENABLED` | `false` | Opt in to Console sign-in through the unified authentication platform's OIDC Provider facade. Requires the platform, a `console` binding and its provider to be enabled, and an explicit administrator-created/linked Console account (no auto-provisioning or claim-to-role mapping). Turning it off rejects Auth Center start/callback/exchange/link without touching the legacy Console OIDC, password or passkey paths or deleting data. |
 | `ADMIN_EMAIL` | `admin@pingwaf.local` | Initial admin email |
 | `ADMIN_PASSWORD` | **none — required on a fresh database** | Initial admin password. An empty value makes the first boot fail instead of seeding a known account; `deploy/compose/install.sh` generates a random one and prints it once. The dashboard forces a change at first login |
 | `ALLOW_REGISTRATION` | `false` | Allow new user signups |
@@ -436,6 +437,7 @@ and therefore no file key:
 | `PINGWAF_CORS_ORIGINS` | `[]` (same-origin only) | Allowed CORS origins, comma-separated. With no value the API sends **no** CORS headers, so only same-origin callers work |
 | `PINGWAF_SECRET_KEY` | unset | Instance key for sealed secrets (notification channels, AI provider key, backup-target credentials). Set 32 random bytes; unset = clear text for channel/AI/backup fields. Auth-center binding secrets and signing material require the key when created or modified (fail closed); legacy plaintext remains readable/preserved without automatic migration, and unrelated settings updates may still succeed while it exists. No online rotation — see [`SECURITY.md`](../SECURITY.md#credentials-and-secrets) |
 | `PINGWAF_AUTH_CENTER_ADDR` | `127.0.0.1:9082` | Loopback-only auth-center listener; same-host replicas need distinct addresses. Reverse proxies must overwrite `X-Real-IP`/`X-Forwarded-For` and forward the platform `public_url` here; see [Unified Authentication Platform](#unified-authentication-platform-auth-center) |
+| `PINGWAF_CONSOLE_AUTH_CENTER_ENABLED` | `false` | Opt in to Console login through the auth-center OIDC facade (requires an enabled platform, enabled `console` binding/provider and an explicitly linked local account); disabling rejects Auth Center Console start/callback/exchange/link without touching legacy Console auth paths or data |
 | `PINGWAF_PASSKEY_ENABLED` | `true` | Offer passkey (WebAuthn) registration and login. Passkeys need a secure context: HTTPS under a hostname, or `localhost` |
 | `PINGWAF_PASSKEY_RP_NAME` | `PingWAF` | Relying party name shown by the authenticator |
 | `PINGWAF_PASSKEY_RP_ID` | derived from the request | Relying party ID, i.e. the effective domain |
@@ -1244,7 +1246,15 @@ A hardening pass before exposing the control plane beyond localhost:
   backups; short-lived flow/code rows contain plaintext PKCE state, nonces and
   filtered identity claims for their TTL, so treat database backups as secrets.
   Binding secrets, the platform master secret and the ES256 signing key are
-  sealed with `PINGWAF_SECRET_KEY` (AES-256-GCM with per-field AAD). Creating or
+  sealed with `PINGWAF_SECRET_KEY` (AES-256-GCM with per-field AAD). Console
+  Auth Center login states seal their PKCE verifier with the same instance key
+  and a state-bound AAD; they fail closed when the key is missing or
+  unreadable and are deleted with the state row on consumption/expiry. Console
+  Auth Center login is opt-in via `PINGWAF_CONSOLE_AUTH_CENTER_ENABLED` (default
+  `false`); it uses explicit administrator-created/linked local users, never
+  auto-provisions accounts or maps upstream claims to Console roles, keeps the
+  legacy Console OIDC/password/passkey paths untouched, and can be rolled back
+  by turning the switch off. Creating or
   modifying an auth-center binding secret or platform signing material requires
   `PINGWAF_SECRET_KEY` and fails closed when the key is missing; new or changed
   values are not silently stored in plaintext. Legacy plaintext rows remain

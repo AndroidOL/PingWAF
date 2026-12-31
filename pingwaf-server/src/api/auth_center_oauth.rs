@@ -1625,10 +1625,30 @@ fn html_response(status: StatusCode, body: String) -> Response {
     response
 }
 
+fn render_consumer_context(
+    binding: &auth_provider_binding::Model,
+    redirect_uri: &str,
+) -> String {
+    let application = match binding.consumer_kind.as_str() {
+        "console" => "PingWAF Console",
+        "portal" => "PingWAF Portal",
+        "site" => "PingWAF Site",
+        _ => "PingWAF",
+    };
+    match url::Url::parse(redirect_uri)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+    {
+        Some(host) => format!("{application} ({host})"),
+        None => application.to_string(),
+    }
+}
+
 fn render_login_page(
     provider: &auth_provider::Model,
     flow_token: &str,
     error: &str,
+    consumer_context: &str,
 ) -> String {
     let alert = if error.is_empty() {
         String::new()
@@ -1641,14 +1661,15 @@ fn render_login_page(
     format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PingWAF Sign in</title>
 <style>body{{font-family:system-ui,sans-serif;background:#f6f7f9;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}}.card{{background:#fff;padding:2rem;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.08);width:min(92vw,380px)}}h1{{margin:0 0 .5rem;font-size:1.5rem}}.muted{{color:#667}}label{{display:block;margin:.8rem 0;font-size:.9rem}}input{{display:block;width:100%;box-sizing:border-box;padding:.55rem;margin-top:.25rem;border:1px solid #ccd;border-radius:6px}}button{{width:100%;padding:.65rem;margin-top:.6rem;border:0;border-radius:6px;background:#f05a28;color:#fff;font-weight:600;cursor:pointer}}.alert{{background:#fee;color:#a00;padding:.6rem;border-radius:6px;margin:.8rem 0}}</style></head>
-<body><main class="card"><h1>Sign in</h1><p class="muted">{}</p>{alert}<form method="post" action="/auth-center/login">
+<body><main class="card"><h1>Sign in</h1><p class="muted">{consumer}</p><p class="muted">{provider}</p>{alert}<form method="post" action="/auth-center/login">
 <input type="hidden" name="flow" value="{flow}">
 <input type="hidden" name="csrf_token" value="{flow}">
 <label>Username<input name="username" type="text" autocomplete="username" required></label>
 <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
 <button type="submit">Sign in</button>
 </form></main></body></html>"#,
-        html_escape(&provider.name),
+        consumer = html_escape(consumer_context),
+        provider = html_escape(&provider.name),
         alert = alert,
         flow = html_escape(flow_token)
     )
@@ -1678,7 +1699,9 @@ async fn login_page(
             Ok(loaded) => loaded,
             Err(response) => return response,
         };
-    let html = render_login_page(&loaded.provider, flow_token, "");
+    let context =
+        render_consumer_context(&loaded.binding, &loaded.flow.redirect_uri);
+    let html = render_login_page(&loaded.provider, flow_token, "", &context);
     html_response(StatusCode::OK, html)
 }
 
@@ -1710,6 +1733,8 @@ async fn login_submit(
             Ok(loaded) => loaded,
             Err(response) => return response,
         };
+    let context =
+        render_consumer_context(&loaded.binding, &loaded.flow.redirect_uri);
     let username = form.username.trim();
     if username.is_empty()
         || form.password.is_empty()
@@ -1722,6 +1747,7 @@ async fn login_submit(
                 &loaded.provider,
                 flow_token,
                 "Invalid username or password",
+                &context,
             ),
         );
     }
@@ -1749,6 +1775,7 @@ async fn login_submit(
                     &loaded.provider,
                     flow_token,
                     "Invalid username or password",
+                    &context,
                 ),
             );
         },
@@ -2473,6 +2500,41 @@ mod tests {
             Some(("client".to_string(), "s3cret".to_string()))
         );
     }
+    #[test]
+    fn login_page_consumer_context_is_escaped() {
+        let binding = auth_provider_binding::Model {
+            id: uuid::Uuid::new_v4(),
+            provider_id: uuid::Uuid::new_v4(),
+            consumer_kind: "console".into(),
+            consumer_id: None,
+            enabled: true,
+            config: json!({}),
+            config_version: 1,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let context = render_consumer_context(
+            &binding,
+            "https://console.example.com/api/v1/auth/oidc/x/callback",
+        );
+        assert_eq!(context, "PingWAF Console (console.example.com)");
+        let provider = auth_provider::Model {
+            id: uuid::Uuid::new_v4(),
+            name: "Dex <script>".into(),
+            kind: "oidc".into(),
+            enabled: true,
+            config: json!({}),
+            config_version: 1,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let html = render_login_page(&provider, "flow-token", "", "<unsafe>");
+        assert!(html.contains("&lt;unsafe&gt;"));
+        assert!(html.contains("Dex &lt;script&gt;"));
+        assert!(!html.contains("<unsafe>"));
+        assert!(html.contains("action=\"/auth-center/login\""));
+    }
+
     #[test]
     fn untrusted_log_values_are_sanitized_and_bounded() {
         assert_eq!(sanitize_log_value("invalid_client"), "invalid_client");

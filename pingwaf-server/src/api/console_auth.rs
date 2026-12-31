@@ -5,15 +5,18 @@
 //! off, and "only OIDC" is guarded by a local break-glass administrator plus at
 //! least one working OIDC administrator identity.
 
+use std::collections::HashSet;
+
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -21,9 +24,11 @@ use url::Url;
 use crate::api::error::ApiError;
 use crate::api::state::AppState;
 use crate::auth::middleware::AdminUser;
+use crate::auth_center::consumer as auth_center_consumer;
 use crate::models::{
-    auth_source, console_auth_setting, console_oidc_provider,
-    console_role_mapping, console_user_identity, role, user,
+    auth_source, console_auth_center_identity, console_auth_setting,
+    console_oidc_provider, console_role_mapping, console_user_identity, role,
+    user,
 };
 
 /// Substituted for a stored console OIDC client secret in every API response.
@@ -73,47 +78,154 @@ pub async fn load_settings(
     Ok(row)
 }
 
+/// Fixed PostgreSQL advisory transaction lock key shared by every write that
+/// can change whether OIDC-only Console login still has a valid administrator
+/// authentication path. All such paths acquire this lock first, inside their
+/// transaction, before any row/table lock.
+pub(crate) const CONSOLE_OIDC_POLICY_LOCK_KEY: i64 = 0x434f_4e53_4f4c_454f;
+
+/// Acquires the shared Console OIDC-only advisory transaction lock. Must be
+/// called inside a transaction; callers lock rows only afterwards.
+pub(crate) async fn lock_console_oidc_policy_guard<C: ConnectionTrait>(
+    conn: &C,
+) -> Result<(), ApiError> {
+    conn.execute(Statement::from_sql_and_values(
+        conn.get_database_backend(),
+        "SELECT pg_advisory_xact_lock($1)",
+        [CONSOLE_OIDC_POLICY_LOCK_KEY.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// The local administrator that may still sign in when local login is off.
 pub async fn break_glass_admin(
     state: &AppState,
+) -> Result<Option<user::Model>, ApiError> {
+    break_glass_admin_with(&state.db).await
+}
+
+async fn break_glass_admin_with<C: ConnectionTrait>(
+    conn: &C,
 ) -> Result<Option<user::Model>, ApiError> {
     Ok(user::Entity::find()
         .filter(user::Column::BreakGlass.eq(true))
         .filter(user::Column::Disabled.eq(false))
         .filter(user::Column::Role.eq(role::ADMIN))
         .filter(user::Column::AuthSource.eq(auth_source::LOCAL))
-        .one(&state.db)
+        .one(conn)
         .await?)
 }
 
-/// Number of enabled administrators reachable through an enabled console OIDC
-/// identity. This is the second half of the "only OIDC" guard.
-pub async fn oidc_admin_count(state: &AppState) -> Result<i64, ApiError> {
-    let sql = "SELECT COUNT(DISTINCT u.id)::BIGINT AS count \
+async fn legacy_oidc_admin_user_ids<C: ConnectionTrait>(
+    conn: &C,
+) -> Result<HashSet<uuid::Uuid>, ApiError> {
+    let sql = "SELECT DISTINCT u.id AS user_id \
                FROM console_user_identities i \
                JOIN users u ON u.id = i.user_id \
                JOIN console_oidc_providers p ON p.id = i.provider_id \
                WHERE u.role = $1 AND u.disabled = false \
                  AND p.enabled = true";
-    let row = sea_orm::ConnectionTrait::query_one(
-        &state.db,
-        sea_orm::Statement::from_sql_and_values(
-            state.db.get_database_backend(),
+    let rows = conn
+        .query_all(Statement::from_sql_and_values(
+            conn.get_database_backend(),
             sql,
             [role::ADMIN.into()],
-        ),
-    )
-    .await?
-    .ok_or_else(|| ApiError::Internal("count query returned no row".into()))?;
-    Ok(row.try_get("", "count")?)
+        ))
+        .await?;
+    let mut ids = HashSet::with_capacity(rows.len());
+    for row in rows {
+        ids.insert(row.try_get::<uuid::Uuid>("", "user_id")?);
+    }
+    Ok(ids)
+}
+
+/// Number of distinct enabled administrators reachable through an active
+/// OIDC administrator identity (legacy Console OIDC union Auth Center when
+/// enabled). A user with identities from both paths counts once.
+async fn oidc_admin_count_with<C: ConnectionTrait>(
+    state: &AppState,
+    conn: &C,
+) -> Result<i64, ApiError> {
+    let mut ids = legacy_oidc_admin_user_ids(conn).await?;
+    if state.config.console_auth_center_enabled {
+        let auth_center_ids =
+            crate::auth_center::consumer::console_oidc_admin_user_ids(conn)
+                .await
+                .map_err(ApiError::internal_generic)?;
+        ids.extend(auth_center_ids);
+    }
+    Ok(ids.len() as i64)
+}
+
+/// Number of enabled administrators reachable through an enabled console OIDC
+/// identity. This is the second half of the "only OIDC" guard.
+pub async fn oidc_admin_count(state: &AppState) -> Result<i64, ApiError> {
+    oidc_admin_count_with(state, &state.db).await
+}
+
+/// Count enabled console OIDC login paths: legacy providers plus eligible
+/// Auth Center Console bindings when the feature is enabled.
+async fn enabled_provider_count_with<C: ConnectionTrait>(
+    state: &AppState,
+    conn: &C,
+) -> Result<i64, ApiError> {
+    let legacy = console_oidc_provider::Entity::find()
+        .filter(console_oidc_provider::Column::Enabled.eq(true))
+        .count(conn)
+        .await? as i64;
+    if !state.config.console_auth_center_enabled {
+        return Ok(legacy);
+    }
+    let auth_center =
+        crate::auth_center::consumer::console_enabled_binding_count(conn)
+            .await
+            .map_err(ApiError::internal_generic)?;
+    Ok(legacy + auth_center)
 }
 
 /// Count enabled console OIDC providers.
 pub async fn enabled_provider_count(state: &AppState) -> Result<i64, ApiError> {
-    Ok(console_oidc_provider::Entity::find()
-        .filter(console_oidc_provider::Column::Enabled.eq(true))
-        .count(&state.db)
-        .await? as i64)
+    enabled_provider_count_with(state, &state.db).await
+}
+
+/// Recomputes the OIDC-only invariant against the current transaction state.
+/// Callers must already hold the advisory lock and have applied their change
+/// in `conn`. Returns a 409 error when the invariant is violated.
+pub(crate) async fn enforce_oidc_only_invariant<C: ConnectionTrait>(
+    state: &AppState,
+    conn: &C,
+) -> Result<(), ApiError> {
+    let Some(settings) = console_auth_setting::Entity::find_by_id(1)
+        .one(conn)
+        .await?
+    else {
+        return Ok(());
+    };
+    if settings.password_enabled
+        || settings.passkey_enabled
+        || !settings.oidc_enabled
+    {
+        return Ok(());
+    }
+    if break_glass_admin_with(conn).await?.is_none() {
+        return Err(ApiError::Conflict(
+            "OIDC-only login requires an enabled local break-glass administrator"
+                .into(),
+        ));
+    }
+    if enabled_provider_count_with(state, conn).await? == 0 {
+        return Err(ApiError::Conflict(
+            "OIDC-only login requires an enabled console OIDC provider".into(),
+        ));
+    }
+    if oidc_admin_count_with(state, conn).await? == 0 {
+        return Err(ApiError::Conflict(
+            "OIDC-only login requires an enabled OIDC administrator identity"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -213,6 +325,14 @@ pub fn routes() -> Router<AppState> {
             "/console-auth/users/{user_id}/link/{provider_id}",
             axum::routing::post(start_link),
         )
+        .route(
+            "/console-auth/users/{user_id}/auth-center-identities",
+            get(list_auth_center_identities),
+        )
+        .route(
+            "/console-auth/users/{user_id}/auth-center-identities/{identity_id}",
+            axum::routing::delete(delete_auth_center_identity),
+        )
 }
 
 async fn show_policy(
@@ -227,7 +347,28 @@ async fn update_policy(
     _admin: AdminUser,
     Json(payload): Json<PolicyUpdate>,
 ) -> Result<Json<PolicyView>, ApiError> {
-    let current = load_settings(&state).await?;
+    let txn = state.db.begin().await?;
+    lock_console_oidc_policy_guard(&txn).await?;
+    let current = match console_auth_setting::Entity::find_by_id(1)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+    {
+        Some(row) => row,
+        None => {
+            let row = defaults();
+            console_auth_setting::ActiveModel {
+                id: Set(row.id),
+                password_enabled: Set(row.password_enabled),
+                passkey_enabled: Set(row.passkey_enabled),
+                oidc_enabled: Set(row.oidc_enabled),
+                updated_at: Set(row.updated_at),
+            }
+            .insert(&txn)
+            .await?;
+            row
+        },
+    };
     let password_enabled =
         payload.password_enabled.unwrap_or(current.password_enabled);
     let passkey_enabled =
@@ -238,29 +379,6 @@ async fn update_policy(
         return Err(ApiError::BadRequest(
             "at least one console sign-in method must stay enabled".into(),
         ));
-    }
-
-    let oidc_only = !password_enabled && !passkey_enabled && oidc_enabled;
-    if oidc_only {
-        let break_glass = break_glass_admin(&state).await?;
-        if break_glass.is_none() {
-            return Err(ApiError::Conflict(
-                "OIDC-only login requires an enabled local break-glass administrator"
-                    .into(),
-            ));
-        }
-        if enabled_provider_count(&state).await? == 0 {
-            return Err(ApiError::Conflict(
-                "OIDC-only login requires an enabled console OIDC provider"
-                    .into(),
-            ));
-        }
-        if oidc_admin_count(&state).await? == 0 {
-            return Err(ApiError::Conflict(
-                "OIDC-only login requires an enabled OIDC administrator identity"
-                    .into(),
-            ));
-        }
     }
 
     let local_was_enabled = current.password_enabled || current.passkey_enabled;
@@ -274,7 +392,9 @@ async fn update_policy(
     active.passkey_enabled = Set(passkey_enabled);
     active.oidc_enabled = Set(oidc_enabled);
     active.updated_at = Set(Utc::now());
-    active.update(&state.db).await?;
+    active.update(&txn).await?;
+
+    enforce_oidc_only_invariant(&state, &txn).await?;
 
     // Enforce the new policy on existing sessions immediately. Local sessions
     // are revoked only when every local method is off; the break-glass account
@@ -287,7 +407,7 @@ async fn update_policy(
             )
             .filter(user::Column::AuthSource.eq(auth_source::LOCAL))
             .filter(user::Column::BreakGlass.eq(false))
-            .exec(&state.db)
+            .exec(&txn)
             .await?;
     }
     if revoke_oidc {
@@ -297,9 +417,10 @@ async fn update_policy(
                 Expr::col(user::Column::TokenVersion).add(1),
             )
             .filter(user::Column::AuthSource.eq(auth_source::OIDC))
-            .exec(&state.db)
+            .exec(&txn)
             .await?;
     }
+    txn.commit().await?;
 
     tracing::info!(
         password_enabled,
@@ -350,12 +471,33 @@ pub async fn break_glass_exists(
     state: &AppState,
     except: Option<uuid::Uuid>,
 ) -> Result<bool, ApiError> {
+    break_glass_exists_with(&state.db, except).await
+}
+
+pub(crate) async fn break_glass_exists_with<C: ConnectionTrait>(
+    conn: &C,
+    except: Option<uuid::Uuid>,
+) -> Result<bool, ApiError> {
     let mut query =
         user::Entity::find().filter(user::Column::BreakGlass.eq(true));
     if let Some(id) = except {
         query = query.filter(user::Column::Id.ne(id));
     }
-    Ok(query.one(&state.db).await?.is_some())
+    Ok(query.one(conn).await?.is_some())
+}
+
+pub(crate) async fn oidc_only_active_with<C: ConnectionTrait>(
+    conn: &C,
+) -> Result<bool, ApiError> {
+    let Some(settings) = console_auth_setting::Entity::find_by_id(1)
+        .one(conn)
+        .await?
+    else {
+        return Ok(false);
+    };
+    Ok(!settings.password_enabled
+        && !settings.passkey_enabled
+        && settings.oidc_enabled)
 }
 
 // ─── Console OIDC providers ───────────────────────────────────────────────
@@ -696,6 +838,8 @@ async fn create_provider(
                 .into(),
         ));
     }
+    let txn = state.db.begin().await?;
+    lock_console_oidc_policy_guard(&txn).await?;
     let now = Utc::now();
     let row = console_oidc_provider::ActiveModel {
         id: Set(uuid::Uuid::new_v4()),
@@ -711,8 +855,10 @@ async fn create_provider(
         created_at: Set(now),
         updated_at: Set(now),
     }
-    .insert(&state.db)
+    .insert(&txn)
     .await?;
+    enforce_oidc_only_invariant(&state, &txn).await?;
+    txn.commit().await?;
     tracing::info!(provider_id = %row.id, "console OIDC provider created");
     Ok((StatusCode::CREATED, Json(view_provider(&state, row)?)))
 }
@@ -734,7 +880,15 @@ async fn update_provider(
     axum::extract::Path(provider_id): axum::extract::Path<String>,
     Json(payload): Json<UpdateProviderRequest>,
 ) -> Result<Json<ProviderView>, ApiError> {
-    let row = provider_row(&state, &provider_id).await?;
+    let txn = state.db.begin().await?;
+    lock_console_oidc_policy_guard(&txn).await?;
+    let provider_id = uuid::Uuid::parse_str(&provider_id)
+        .map_err(|_| ApiError::BadRequest("invalid provider id".into()))?;
+    let row = console_oidc_provider::Entity::find_by_id(provider_id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("provider not found".into()))?;
     let allow_private = payload
         .allow_private_network
         .unwrap_or(row.allow_private_network);
@@ -792,7 +946,9 @@ async fn update_provider(
     active.allow_private_network = Set(allow_private);
     active.allow_insecure_http = Set(allow_insecure);
     active.updated_at = Set(Utc::now());
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&txn).await?;
+    enforce_oidc_only_invariant(&state, &txn).await?;
+    txn.commit().await?;
     tracing::info!(provider_id = %updated.id, "console OIDC provider updated");
     Ok(Json(view_provider(&state, updated)?))
 }
@@ -802,10 +958,18 @@ async fn delete_provider(
     _admin: AdminUser,
     axum::extract::Path(provider_id): axum::extract::Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let row = provider_row(&state, &provider_id).await?;
+    let txn = state.db.begin().await?;
+    lock_console_oidc_policy_guard(&txn).await?;
+    let provider_id = uuid::Uuid::parse_str(&provider_id)
+        .map_err(|_| ApiError::BadRequest("invalid provider id".into()))?;
+    let row = console_oidc_provider::Entity::find_by_id(provider_id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("provider not found".into()))?;
     let identities = console_user_identity::Entity::find()
         .filter(console_user_identity::Column::ProviderId.eq(row.id))
-        .count(&state.db)
+        .count(&txn)
         .await?;
     if identities > 0 {
         return Err(ApiError::Conflict(
@@ -813,8 +977,10 @@ async fn delete_provider(
         ));
     }
     console_oidc_provider::Entity::delete_by_id(row.id)
-        .exec(&state.db)
+        .exec(&txn)
         .await?;
+    enforce_oidc_only_invariant(&state, &txn).await?;
+    txn.commit().await?;
     tracing::info!(provider_id = %row.id, "console OIDC provider deleted");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -915,7 +1081,9 @@ async fn update_role_mapping(
     let row = console_role_mapping::Entity::find_by_id(mapping_id)
         .one(&state.db)
         .await?
-        .filter(|row| row.provider_id == provider.id)
+        .filter(|row: &console_role_mapping::Model| {
+            row.provider_id == provider.id
+        })
         .ok_or_else(|| ApiError::NotFound("mapping not found".into()))?;
     if provider.auto_provision
         && row.enabled
@@ -953,7 +1121,9 @@ async fn delete_role_mapping(
     let row = console_role_mapping::Entity::find_by_id(mapping_id)
         .one(&state.db)
         .await?
-        .filter(|row| row.provider_id == provider.id)
+        .filter(|row: &console_role_mapping::Model| {
+            row.provider_id == provider.id
+        })
         .ok_or_else(|| ApiError::NotFound("mapping not found".into()))?;
     if provider.auto_provision
         && row.enabled
@@ -1033,23 +1203,29 @@ async fn delete_identity(
         .map_err(|_| ApiError::BadRequest("invalid user id".into()))?;
     let identity_id = uuid::Uuid::parse_str(&identity_id)
         .map_err(|_| ApiError::BadRequest("invalid identity id".into()))?;
-    let identity = console_user_identity::Entity::find_by_id(identity_id)
-        .one(&state.db)
+    let txn = state.db.begin().await?;
+    lock_console_oidc_policy_guard(&txn).await?;
+    let identity = match console_user_identity::Entity::find_by_id(identity_id)
+        .lock_exclusive()
+        .one(&txn)
         .await?
-        .filter(|row| row.user_id == user_id)
-        .ok_or_else(|| ApiError::NotFound("identity not found".into()))?;
+    {
+        Some(row) if row.user_id == user_id => row,
+        _ => return Err(ApiError::NotFound("identity not found".into())),
+    };
     console_user_identity::Entity::delete_by_id(identity.id)
-        .exec(&state.db)
+        .exec(&txn)
         .await?;
 
     let account = user::Entity::find_by_id(user_id)
-        .one(&state.db)
+        .lock_exclusive()
+        .one(&txn)
         .await?
         .ok_or_else(|| ApiError::NotFound("user not found".into()))?;
     let is_oidc = account.auth_source == auth_source::OIDC;
     let remaining = console_user_identity::Entity::find()
         .filter(console_user_identity::Column::UserId.eq(user_id))
-        .count(&state.db)
+        .count(&txn)
         .await?;
     let mut active: user::ActiveModel = account.into();
     active.token_version = Set(active.token_version.unwrap() + 1);
@@ -1057,24 +1233,60 @@ async fn delete_identity(
         active.disabled = Set(true);
     }
     active.updated_at = Set(Utc::now());
-    active.update(&state.db).await?;
+    active.update(&txn).await?;
+    enforce_oidc_only_invariant(&state, &txn).await?;
+    txn.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn start_link(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     axum::extract::Path((user_id, provider_id)): axum::extract::Path<(
         String,
         String,
     )>,
+    headers: HeaderMap,
 ) -> Result<axum::response::Response, ApiError> {
     let user_id = uuid::Uuid::parse_str(&user_id)
         .map_err(|_| ApiError::BadRequest("invalid user id".into()))?;
-    let account = user::Entity::find_by_id(user_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| ApiError::NotFound("user not found".into()))?;
+    let account = match user::Entity::find_by_id(user_id).one(&state.db).await?
+    {
+        Some(row) if row.role != role::SYSTEM => row,
+        _ => return Err(ApiError::NotFound("user not found".into())),
+    };
+    if let Ok(id) = uuid::Uuid::parse_str(&provider_id) {
+        let legacy_exists = console_oidc_provider::Entity::find_by_id(id)
+            .one(&state.db)
+            .await?
+            .is_some();
+        let binding_exists =
+            auth_center_consumer::auth_center_binding_exists(&state.db, id)
+                .await
+                .map_err(ApiError::internal_generic)?;
+        if legacy_exists && binding_exists {
+            tracing::error!(
+                provider_id = %id,
+                "console OIDC provider id collides with auth-center binding"
+            );
+            return Err(ApiError::Conflict(
+                "OIDC provider id is ambiguous".into(),
+            ));
+        }
+        if !legacy_exists
+            && binding_exists
+            && state.config.console_auth_center_enabled
+        {
+            return crate::api::oidc_login::start_auth_center_link_response(
+                &state,
+                admin.id(),
+                user_id,
+                id,
+                &headers,
+            )
+            .await;
+        }
+    }
     if account.auth_source != auth_source::LOCAL || account.disabled {
         return Err(ApiError::BadRequest(
             "only an enabled local account can be linked".into(),
@@ -1086,6 +1298,92 @@ async fn start_link(
     }
     crate::api::oidc_login::start_link_response(&state, &provider, user_id)
         .await
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuthCenterIdentityView {
+    pub id: uuid::Uuid,
+    pub binding_id: uuid::Uuid,
+    pub issuer: String,
+    pub subject: String,
+    pub email_at_link: Option<String>,
+    pub created_at: chrono::DateTime<Utc>,
+    pub last_login_at: Option<chrono::DateTime<Utc>>,
+}
+
+async fn list_auth_center_identities(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    axum::extract::Path(user_id): axum::extract::Path<String>,
+) -> Result<Json<Vec<AuthCenterIdentityView>>, ApiError> {
+    let user_id = uuid::Uuid::parse_str(&user_id)
+        .map_err(|_| ApiError::BadRequest("invalid user id".into()))?;
+    let rows = console_auth_center_identity::Entity::find()
+        .filter(console_auth_center_identity::Column::UserId.eq(user_id))
+        .order_by_asc(console_auth_center_identity::Column::CreatedAt)
+        .all(&state.db)
+        .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| AuthCenterIdentityView {
+                id: row.id,
+                binding_id: row.binding_id,
+                issuer: row.issuer,
+                subject: row.subject,
+                email_at_link: row.email_at_link,
+                created_at: row.created_at,
+                last_login_at: row.last_login_at,
+            })
+            .collect(),
+    ))
+}
+
+async fn delete_auth_center_identity(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    axum::extract::Path((user_id, identity_id)): axum::extract::Path<(
+        String,
+        String,
+    )>,
+) -> Result<StatusCode, ApiError> {
+    let user_id = uuid::Uuid::parse_str(&user_id)
+        .map_err(|_| ApiError::BadRequest("invalid user id".into()))?;
+    let identity_id = uuid::Uuid::parse_str(&identity_id)
+        .map_err(|_| ApiError::BadRequest("invalid identity id".into()))?;
+    let txn = state.db.begin().await?;
+    lock_console_oidc_policy_guard(&txn).await?;
+    let identity =
+        match console_auth_center_identity::Entity::find_by_id(identity_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+        {
+            Some(row) if row.user_id == user_id => row,
+            _ => return Err(ApiError::NotFound("identity not found".into())),
+        };
+    console_auth_center_identity::Entity::delete_by_id(identity.id)
+        .exec(&txn)
+        .await?;
+    let account = user::Entity::find_by_id(user_id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("user not found".into()))?;
+    let mut active: user::ActiveModel = account.into();
+    active.token_version = Set(active.token_version.unwrap() + 1);
+    active.updated_at = Set(Utc::now());
+    active.update(&txn).await?;
+    enforce_oidc_only_invariant(&state, &txn).await?;
+    txn.commit().await?;
+    tracing::info!(
+        event = "console_auth_center_identity_unlinked",
+        initiator_admin_user_id = %admin.id(),
+        link_user_id = %user_id,
+        binding_id = %identity.binding_id,
+        identity_id = %identity_id,
+        "console Auth Center identity unlinked"
+    );
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
@@ -1166,5 +1464,506 @@ mod tests {
         payload.role = "admin".into();
         payload.operator = "unknown".into();
         assert!(validate_mapping(&payload).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::api::state::AppState;
+    use crate::auth::{AdminUser, AuthUser};
+    use crate::config::ServerConfig;
+    use crate::grpc::AgentRegistry;
+    use crate::migration::Migrator;
+    use crate::models::{
+        auth_center_setting, auth_provider, auth_provider_binding,
+        console_auth_center_code, console_auth_center_state,
+        console_oidc_provider, console_user_identity,
+    };
+    use sea_orm::{
+        ActiveModelTrait, ConnectionTrait, Database, EntityTrait,
+        TransactionTrait,
+    };
+    use sea_orm_migration::MigratorTrait;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    fn admin_user(id: uuid::Uuid) -> AdminUser {
+        AdminUser(AuthUser::new(id, "admin@example.com", "admin"))
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PINGWAF_TEST_DATABASE_URL pointing at a throwaway PostgreSQL"]
+    async fn console_oidc_only_guard_and_cleanup_are_concurrency_safe() {
+        let url = std::env::var("PINGWAF_TEST_DATABASE_URL").expect(
+            "set PINGWAF_TEST_DATABASE_URL to a throwaway PostgreSQL database",
+        );
+        let db = Database::connect(&url).await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+
+        // Clear singleton/global rows that may exist from a previous run of
+        // this throwaway database test.
+        db.execute_unprepared("DELETE FROM console_auth_center_identities")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_auth_center_states")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_auth_center_codes")
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "UPDATE users SET break_glass = false WHERE break_glass = true",
+        )
+        .await
+        .unwrap();
+
+        let now = Utc::now();
+        let break_glass_id = uuid::Uuid::new_v4();
+        let admin_id = uuid::Uuid::new_v4();
+        for (id, break_glass) in [(break_glass_id, true), (admin_id, false)] {
+            user::ActiveModel {
+                id: Set(id),
+                email: Set(format!("{id}@example.com")),
+                password_hash: Set("hash".into()),
+                auth_source: Set(auth_source::LOCAL.into()),
+                break_glass: Set(break_glass),
+                name: Set(None),
+                role: Set(role::ADMIN.into()),
+                disabled: Set(false),
+                must_change_password: Set(false),
+                token_version: Set(0),
+                created_at: Set(now),
+                updated_at: Set(now),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+
+        // Console policy starts as local-enabled, OIDC-enabled.
+        let policy = console_auth_setting::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active: console_auth_setting::ActiveModel = policy.into();
+        active.password_enabled = Set(true);
+        active.passkey_enabled = Set(false);
+        active.oidc_enabled = Set(true);
+        active.updated_at = Set(now);
+        active.update(&db).await.unwrap();
+
+        // Auth Center platform, provider and Console binding.
+        let settings = auth_center_setting::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut settings_active: auth_center_setting::ActiveModel =
+            settings.into();
+        settings_active.enabled = Set(true);
+        settings_active.public_url = Set("https://console.test".into());
+        settings_active.master_secret = Set("legacy-master".into());
+        settings_active.private_key_der_b64 = Set("legacy-key".into());
+        settings_active.jwk_x = Set("x".into());
+        settings_active.jwk_y = Set("y".into());
+        settings_active.kid = Set("kid".into());
+        settings_active.config_version = Set(1);
+        settings_active.updated_at = Set(now);
+        settings_active.update(&db).await.unwrap();
+
+        let provider_id = uuid::Uuid::new_v4();
+        auth_provider::ActiveModel {
+            id: Set(provider_id),
+            name: Set(format!("provider-{provider_id}")),
+            kind: Set("oidc".into()),
+            enabled: Set(true),
+            config: Set(serde_json::json!({
+                "issuer": "https://idp.example.com"
+            })),
+            config_version: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let binding_id = uuid::Uuid::new_v4();
+        auth_provider_binding::ActiveModel {
+            id: Set(binding_id),
+            provider_id: Set(provider_id),
+            consumer_kind: Set("console".into()),
+            consumer_id: Set(None),
+            enabled: Set(true),
+            config: Set(serde_json::json!({"client_id": "client"})),
+            config_version: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let identity_id = uuid::Uuid::new_v4();
+        console_auth_center_identity::ActiveModel {
+            id: Set(identity_id),
+            user_id: Set(admin_id),
+            binding_id: Set(binding_id),
+            issuer: Set("https://console.test/auth-center".into()),
+            subject: Set("subject-admin".into()),
+            email_at_link: Set(None),
+            created_at: Set(now),
+            last_login_at: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let state = AppState::new(
+            db.clone(),
+            ServerConfig {
+                console_auth_center_enabled: true,
+                ..Default::default()
+            },
+            AgentRegistry::new(),
+        );
+
+        // S5: the same user reachable through two Auth Center bindings and a
+        // legacy OIDC identity must still count as one OIDC administrator.
+        let second_provider_id = uuid::Uuid::new_v4();
+        let second_binding_id = uuid::Uuid::new_v4();
+        auth_provider::ActiveModel {
+            id: Set(second_provider_id),
+            name: Set(format!("provider-{second_provider_id}")),
+            kind: Set("oidc".into()),
+            enabled: Set(true),
+            config: Set(serde_json::json!({
+                "issuer": "https://idp.example.com"
+            })),
+            config_version: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        auth_provider_binding::ActiveModel {
+            id: Set(second_binding_id),
+            provider_id: Set(second_provider_id),
+            consumer_kind: Set("console".into()),
+            consumer_id: Set(None),
+            enabled: Set(true),
+            config: Set(serde_json::json!({"client_id": "client"})),
+            config_version: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let second_identity_id = uuid::Uuid::new_v4();
+        console_auth_center_identity::ActiveModel {
+            id: Set(second_identity_id),
+            user_id: Set(admin_id),
+            binding_id: Set(second_binding_id),
+            issuer: Set("https://console.test/auth-center".into()),
+            subject: Set("subject-admin-2".into()),
+            email_at_link: Set(None),
+            created_at: Set(now),
+            last_login_at: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let legacy_provider_id = uuid::Uuid::new_v4();
+        console_oidc_provider::ActiveModel {
+            id: Set(legacy_provider_id),
+            name: Set(format!("legacy-{legacy_provider_id}")),
+            enabled: Set(true),
+            issuer: Set("https://legacy.example.com".into()),
+            client_id: Set("legacy-client".into()),
+            client_secret: Set(String::new()),
+            scopes: Set(serde_json::json!(["openid"])),
+            auto_provision: Set(false),
+            allow_private_network: Set(false),
+            allow_insecure_http: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let legacy_identity_id = uuid::Uuid::new_v4();
+        console_user_identity::ActiveModel {
+            id: Set(legacy_identity_id),
+            user_id: Set(admin_id),
+            provider_id: Set(legacy_provider_id),
+            issuer: Set("https://legacy.example.com".into()),
+            subject: Set("legacy-subject".into()),
+            email_at_link: Set(None),
+            created_at: Set(now),
+            last_login_at: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let ac_ids =
+            crate::auth_center::consumer::console_oidc_admin_user_ids(&db)
+                .await
+                .unwrap();
+        assert_eq!(ac_ids, vec![admin_id]);
+        assert_eq!(
+            oidc_admin_count(&state).await.unwrap(),
+            1,
+            "multiple identity paths for one user must be de-duplicated"
+        );
+        console_auth_center_identity::Entity::delete_by_id(second_identity_id)
+            .exec(&db)
+            .await
+            .unwrap();
+        auth_provider_binding::Entity::delete_by_id(second_binding_id)
+            .exec(&db)
+            .await
+            .unwrap();
+        auth_provider::Entity::delete_by_id(second_provider_id)
+            .exec(&db)
+            .await
+            .unwrap();
+        console_user_identity::Entity::delete_by_id(legacy_identity_id)
+            .exec(&db)
+            .await
+            .unwrap();
+        console_oidc_provider::Entity::delete_by_id(legacy_provider_id)
+            .exec(&db)
+            .await
+            .unwrap();
+
+        // Cleanup expires/consumes state/code rows only; identities survive.
+        console_auth_center_state::ActiveModel {
+            state_hash: Set("expired-state".into()),
+            binding_id: Set(binding_id),
+            nonce: Set("n".into()),
+            pkce_verifier: Set("enc:v1:expired".into()),
+            redirect_after: Set("/dashboard".into()),
+            link_user_id: Set(None),
+            initiator_admin_user_id: Set(None),
+            initiator_token_version: Set(None),
+            created_at: Set(now - chrono::Duration::minutes(5)),
+            expires_at: Set(now - chrono::Duration::minutes(1)),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        console_auth_center_state::ActiveModel {
+            state_hash: Set("live-state".into()),
+            binding_id: Set(binding_id),
+            nonce: Set("n".into()),
+            pkce_verifier: Set("enc:v1:live".into()),
+            redirect_after: Set("/dashboard".into()),
+            link_user_id: Set(None),
+            initiator_admin_user_id: Set(None),
+            initiator_token_version: Set(None),
+            created_at: Set(now),
+            expires_at: Set(now + chrono::Duration::minutes(5)),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        console_auth_center_code::ActiveModel {
+            code_hash: Set("expired-code".into()),
+            user_id: Set(admin_id),
+            binding_id: Set(binding_id),
+            redirect_after: Set("/dashboard".into()),
+            created_at: Set(now - chrono::Duration::minutes(5)),
+            expires_at: Set(now - chrono::Duration::minutes(1)),
+            used_at: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        console_auth_center_code::ActiveModel {
+            code_hash: Set("used-code".into()),
+            user_id: Set(admin_id),
+            binding_id: Set(binding_id),
+            redirect_after: Set("/dashboard".into()),
+            created_at: Set(now),
+            expires_at: Set(now + chrono::Duration::minutes(1)),
+            used_at: Set(Some(now)),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        console_auth_center_code::ActiveModel {
+            code_hash: Set("live-code".into()),
+            user_id: Set(admin_id),
+            binding_id: Set(binding_id),
+            redirect_after: Set("/dashboard".into()),
+            created_at: Set(now),
+            expires_at: Set(now + chrono::Duration::minutes(1)),
+            used_at: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let (states, codes) =
+            crate::auth_center::consumer::cleanup_console_auth_center_state(
+                &db,
+            )
+            .await
+            .unwrap();
+        assert_eq!((states, codes), (1, 2));
+        assert!(
+            console_auth_center_state::Entity::find_by_id("live-state")
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some(),
+            "live state must survive cleanup"
+        );
+        assert!(
+            console_auth_center_code::Entity::find_by_id("live-code")
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some(),
+            "live code must survive cleanup"
+        );
+        assert!(
+            console_auth_center_identity::Entity::find_by_id(identity_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some(),
+            "cleanup must never delete identity mappings"
+        );
+
+        // Enabling OIDC-only with a valid break-glass, enabled Auth Center
+        // binding and linked admin identity succeeds.
+        let response = update_policy(
+            State(state.clone()),
+            admin_user(admin_id),
+            Json(PolicyUpdate {
+                password_enabled: Some(false),
+                passkey_enabled: Some(false),
+                oidc_enabled: Some(true),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(response.0.oidc_only);
+
+        // Unlinking the only linked admin identity must be refused and rolled
+        // back atomically so the OIDC-only configuration stays reachable.
+        let unlink = delete_auth_center_identity(
+            State(state.clone()),
+            admin_user(admin_id),
+            axum::extract::Path((
+                admin_id.to_string(),
+                identity_id.to_string(),
+            )),
+        )
+        .await;
+        assert!(unlink.is_err(), "last OIDC admin unlink must fail closed");
+        assert!(
+            console_auth_center_identity::Entity::find_by_id(identity_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some(),
+            "failed unlink must roll back"
+        );
+
+        // Concurrent: enable OIDC-only vs disable the last valid binding using
+        // two independent PostgreSQL connections and the same advisory lock.
+        let current = console_auth_setting::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active: console_auth_setting::ActiveModel = current.into();
+        active.password_enabled = Set(true);
+        active.oidc_enabled = Set(true);
+        active.updated_at = Set(now);
+        active.update(&db).await.unwrap();
+
+        let db_a = Database::connect(&url).await.unwrap();
+        let db_b = Database::connect(&url).await.unwrap();
+        let state_a = state.clone();
+        let state_b = state.clone();
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_a = barrier.clone();
+        let barrier_b = barrier.clone();
+        let a = tokio::spawn(async move {
+            let txn = db_a.begin().await.unwrap();
+            lock_console_oidc_policy_guard(&txn).await.unwrap();
+            barrier_a.wait().await;
+            let current = console_auth_setting::Entity::find_by_id(1)
+                .lock_exclusive()
+                .one(&txn)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut active: console_auth_setting::ActiveModel = current.into();
+            active.password_enabled = Set(false);
+            active.passkey_enabled = Set(false);
+            active.oidc_enabled = Set(true);
+            active.updated_at = Set(Utc::now());
+            active.update(&txn).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let outcome = enforce_oidc_only_invariant(&state_a, &txn).await;
+            if outcome.is_ok() {
+                txn.commit().await.unwrap();
+            }
+            outcome.is_ok()
+        });
+        let b = tokio::spawn(async move {
+            // Let task A acquire the advisory lock first.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            barrier_b.wait().await;
+            let txn = db_b.begin().await.unwrap();
+            lock_console_oidc_policy_guard(&txn).await.unwrap();
+            let binding = auth_provider_binding::Entity::find_by_id(binding_id)
+                .lock_exclusive()
+                .one(&txn)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut active: auth_provider_binding::ActiveModel = binding.into();
+            active.enabled = Set(false);
+            active.updated_at = Set(Utc::now());
+            active.update(&txn).await.unwrap();
+            let outcome = enforce_oidc_only_invariant(&state_b, &txn).await;
+            if outcome.is_ok() {
+                txn.commit().await.unwrap();
+            }
+            outcome.is_ok()
+        });
+        let a_ok = tokio::time::timeout(std::time::Duration::from_secs(5), a)
+            .await
+            .expect("policy transaction deadlocked")
+            .unwrap();
+        let b_ok = tokio::time::timeout(std::time::Duration::from_secs(5), b)
+            .await
+            .expect("binding transaction deadlocked")
+            .unwrap();
+        assert!(a_ok, "enabling OIDC-only should succeed first");
+        assert!(!b_ok, "disabling the last valid binding must be rejected");
+        let final_policy = console_auth_setting::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let final_binding =
+            auth_provider_binding::Entity::find_by_id(binding_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(final_policy.oidc_enabled);
+        assert!(!final_policy.password_enabled);
+        assert!(
+            final_binding.enabled,
+            "rejected binding disable must roll back"
+        );
     }
 }

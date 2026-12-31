@@ -4,6 +4,7 @@
 //! The module provides the plugin contract, consumer bindings, runtime login
 //! flows and the OIDC Provider facade over a shared storage model.
 
+pub mod consumer;
 pub mod ldap;
 pub mod oauth2;
 pub mod oidc;

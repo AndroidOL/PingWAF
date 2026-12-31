@@ -192,6 +192,7 @@ async fn update_settings(
     Json(payload): Json<UpdateSettingsRequest>,
 ) -> Result<Json<SettingsView>, ApiError> {
     let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
     let raw_existing = auth_center_setting::Entity::find_by_id(1)
         .lock_exclusive()
         .one(&txn)
@@ -299,6 +300,7 @@ async fn update_settings(
         auth_center_flow::Entity::delete_many().exec(&txn).await?;
         auth_center_code::Entity::delete_many().exec(&txn).await?;
     }
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     let listener_running = state.auth_center_runtime.is_running().await;
     Ok(Json(settings_view(&row, listener_running)))
@@ -540,6 +542,7 @@ async fn create_provider(
         .validate_provider_config(&payload.config)
         .map_err(ApiError::BadRequest)?;
     let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
     if auth_provider::Entity::find()
         .filter(auth_provider::Column::Name.eq(name.as_str()))
         .one(&txn)
@@ -564,6 +567,7 @@ async fn create_provider(
     .insert(&txn)
     .await
     .map_err(|err| map_provider_create_error(err, &name))?;
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     tracing::info!(
         provider_id = %row.id,
@@ -620,6 +624,7 @@ async fn update_provider(
 ) -> Result<Json<ProviderView>, ApiError> {
     let id = parse_uuid(&provider_id, "provider id")?;
     let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
     let row = auth_provider::Entity::find_by_id(id)
         .lock_exclusive()
         .one(&txn)
@@ -674,6 +679,7 @@ async fn update_provider(
         .map(|binding| binding.id)
         .collect();
     invalidate_flows_for_bindings(&txn, &affected).await?;
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     tracing::info!(
         provider_id = %updated.id,
@@ -696,6 +702,7 @@ async fn delete_provider(
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&provider_id, "provider id")?;
     let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
     let row = auth_provider::Entity::find_by_id(id)
         .lock_exclusive()
         .one(&txn)
@@ -715,6 +722,7 @@ async fn delete_provider(
         .exec(&txn)
         .await
         .map_err(map_provider_delete_error)?;
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     tracing::info!(
         provider_id = %id,
@@ -1075,6 +1083,7 @@ async fn create_binding(
     let now = Utc::now();
     let binding_id = Uuid::new_v4();
     let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
     let locked_provider = auth_provider::Entity::find_by_id(provider.id)
         .lock_exclusive()
         .one(&txn)
@@ -1133,6 +1142,7 @@ async fn create_binding(
     .await
     .map_err(|err| map_binding_create_error(err, &kind))?;
     replace_binding_secrets(&txn, binding_id, plugin, &merged_secrets).await?;
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     tracing::info!(
         binding_id = %binding_id,
@@ -1170,6 +1180,7 @@ async fn update_binding(
 ) -> Result<Json<BindingView>, ApiError> {
     let id = parse_uuid(&binding_id, "binding id")?;
     let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
     let preview = auth_provider_binding::Entity::find_by_id(id)
         .one(&txn)
         .await?
@@ -1221,6 +1232,7 @@ async fn update_binding(
         replace_binding_secrets(&txn, id, plugin, &merged_secrets).await?;
     }
     invalidate_flows_for_bindings(&txn, &[id]).await?;
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     tracing::info!(
         binding_id = %id,
@@ -1245,6 +1257,7 @@ async fn delete_binding(
     let id = parse_uuid(&binding_id, "binding id")?;
     let row = load_binding(&state, id).await?;
     let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
     let _locked = auth_provider_binding::Entity::find_by_id(id)
         .lock_exclusive()
         .one(&txn)
@@ -1253,6 +1266,7 @@ async fn delete_binding(
     auth_provider_binding::Entity::delete_by_id(id)
         .exec(&txn)
         .await?;
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     tracing::info!(
         binding_id = %id,

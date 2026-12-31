@@ -335,12 +335,29 @@ fn is_valid_scope_token(scope: &str) -> bool {
 }
 
 fn validate_redirect_uri(raw: &str) -> Result<RedirectUrl, OidcError> {
+    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(OidcError("Invalid OIDC redirect URI".into()));
+    }
     let url = Url::parse(raw)
         .map_err(|_| OidcError("Invalid OIDC redirect URI".into()))?;
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err(OidcError(
             "OIDC redirect URI must use http or https".into(),
         ));
+    }
+    let prefix = format!("{}://", url.scheme());
+    let has_authority_prefix = raw
+        .get(..prefix.len())
+        .is_some_and(|value| value.eq_ignore_ascii_case(&prefix));
+    if !has_authority_prefix {
+        return Err(OidcError("Invalid OIDC redirect URI".into()));
+    }
+    let authority = raw
+        .get(prefix.len()..)
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .unwrap_or_default();
+    if authority.is_empty() {
+        return Err(OidcError("Invalid OIDC redirect URI".into()));
     }
     let host = url
         .host_str()
@@ -801,10 +818,10 @@ fn validate_pingwaf_claims(
     claims: &Value,
 ) -> Result<(), OidcError> {
     match claims.get("sub").and_then(Value::as_str) {
-        Some(subject) if !subject.is_empty() => {},
+        Some(subject) if !subject.trim().is_empty() => {},
         _ => {
             return Err(OidcError(
-                "ID token subject is missing or empty".into(),
+                "ID token subject is missing or blank".into(),
             ));
         },
     }
@@ -2809,6 +2826,7 @@ mod tests {
                 "email".into(),
                 "custom:scope/with-dot_under".into(),
                 "api://foo.bar/baz".into(),
+                "boundary!#[]~".into(),
             ],
             "https://app.example.com/callback",
             "state-1",
@@ -2829,6 +2847,7 @@ mod tests {
         );
         assert!(scopes.contains(&"custom:scope/with-dot_under"));
         assert!(scopes.contains(&"api://foo.bar/baz"));
+        assert!(scopes.contains(&"boundary!#[]~"));
     }
 
     #[tokio::test]
@@ -2856,6 +2875,20 @@ mod tests {
             ("ftp://app.example.com/callback", "http or https"),
             ("javascript:alert(1)", "http or https"),
             ("/relative/callback", "redirect URI"),
+            ("https://", "redirect URI"),
+            ("https:///callback", "redirect URI"),
+            ("https:/callback", "redirect URI"),
+            ("http://?x=1", "redirect URI"),
+            (
+                "https://app.example.com/callback with space",
+                "redirect URI",
+            ),
+            ("https://app.example.com/callback\n", "redirect URI"),
+            (
+                "https://user%3Apass@app.example.com/callback",
+                "credentials",
+            ),
+            ("https://app.example.com/callback#%66ragment", "fragment"),
             ("http://app.example.com/callback", "HTTPS"),
         ] {
             let err = authorization_url(
@@ -2897,11 +2930,17 @@ mod tests {
     }
 
     #[test]
-    fn id_token_subject_must_be_a_non_empty_string() {
+    fn id_token_subject_must_be_non_blank_and_is_preserved() {
         let provider = provider();
-        let mutations: [fn(&mut Value); 4] = [
+        let mutations: [fn(&mut Value); 6] = [
             |claims: &mut Value| {
                 claims["sub"] = json!("");
+            },
+            |claims: &mut Value| {
+                claims["sub"] = json!("   ");
+            },
+            |claims: &mut Value| {
+                claims["sub"] = json!("\t\n\r ");
             },
             |claims: &mut Value| {
                 claims["sub"] = json!(123);
@@ -2920,12 +2959,25 @@ mod tests {
                 .unwrap_err();
             assert!(!err.0.is_empty(), "invalid subject must be rejected");
         }
-        let empty = token_with("nonce-1", json!("console-client"), |claims| {
-            claims["sub"] = json!("");
+        for blank in ["", "   ", "\t\n\r "] {
+            let token =
+                token_with("nonce-1", json!("console-client"), |claims| {
+                    claims["sub"] = json!(blank);
+                });
+            let err = validate_id_token(&provider, &jwks(), &token, "nonce-1")
+                .unwrap_err();
+            assert!(err.0.contains("subject"), "{blank:?}: {err:?}");
+        }
+        let valid_subject = "user with internal spaces";
+        let token = token_with("nonce-1", json!("console-client"), |claims| {
+            claims["sub"] = json!(valid_subject);
         });
-        let err = validate_id_token(&provider, &jwks(), &empty, "nonce-1")
-            .unwrap_err();
-        assert!(err.0.contains("subject"), "{err:?}");
+        let claims =
+            validate_id_token(&provider, &jwks(), &token, "nonce-1").unwrap();
+        assert_eq!(
+            claims.get("sub").and_then(Value::as_str),
+            Some(valid_subject)
+        );
     }
 
     #[test]

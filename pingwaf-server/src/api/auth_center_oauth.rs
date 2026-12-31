@@ -1613,6 +1613,10 @@ fn html_response(status: StatusCode, body: String) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     apply_no_store_headers(&mut response);
+    response.headers_mut().insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
     response
         .headers_mut()
         .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -2502,6 +2506,14 @@ mod tests {
     }
     #[test]
     fn login_page_consumer_context_is_escaped() {
+        let response = html_response(StatusCode::OK, "<html></html>".into());
+        assert_eq!(
+            response
+                .headers()
+                .get("referrer-policy")
+                .and_then(|value| value.to_str().ok()),
+            Some("same-origin")
+        );
         let binding = auth_provider_binding::Model {
             id: uuid::Uuid::new_v4(),
             provider_id: uuid::Uuid::new_v4(),

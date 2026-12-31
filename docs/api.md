@@ -7849,8 +7849,10 @@ Render the platform credential form for a credential-based provider plugin
 `GET /auth-center/oauth2/authorize`; the flow is bound to the per-login state
 cookie, and expired/unknown flows or missing/duplicate cookies are refused.
 The page is served with `Cache-Control: no-store`, `Pragma: no-cache`,
-`Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`,
-`X-Content-Type-Options: nosniff` and a restrictive CSP.
+`Referrer-Policy: same-origin` (so same-origin form POSTs send an `Origin`
+header for validation without leaking the referrer cross-origin),
+`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and a restrictive
+CSP.
 
 ### POST /auth-center/login
 

@@ -86,18 +86,27 @@ async function startLink(
   const cookies = (await response.headersArray())
     .filter((header) => header.name.toLowerCase() === 'set-cookie')
     .map((header) => header.value)
-  const cookie = cookies.find(
-    (value) =>
-      value.startsWith('__Host-pingwaf_console_ac_state_') ||
-      value.startsWith('pingwaf_console_ac_state_'),
-  )
+  const parsed = cookies
+    .filter(
+      (value) =>
+        value.startsWith('__Host-pingwaf_console_ac_state_') ||
+        value.startsWith('pingwaf_console_ac_state_'),
+    )
+    .map((value) => {
+      const pair = value.split(';')[0]
+      const separator = pair.indexOf('=')
+      return {
+        name: pair.slice(0, separator),
+        value: pair.slice(separator + 1),
+      }
+    })
+    .filter((cookie) => cookie.value.length > 0)
+  const cookie = parsed[parsed.length - 1]
   if (!cookie) throw new Error('link start did not set a Console state cookie')
-  const pair = cookie.split(';')[0]
-  const separator = pair.indexOf('=')
   return {
     url: body.url,
-    cookieName: pair.slice(0, separator),
-    cookieValue: pair.slice(separator + 1),
+    cookieName: cookie.name,
+    cookieValue: cookie.value,
   }
 }
 

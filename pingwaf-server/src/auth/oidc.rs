@@ -321,7 +321,7 @@ async fn discover_config_with_http(
     Ok(discovery)
 }
 
-fn is_valid_scope_token(scope: &str) -> bool {
+pub(crate) fn is_valid_scope_token(scope: &str) -> bool {
     !scope.is_empty()
         && scope.bytes().all(|byte| {
             byte == 0x21

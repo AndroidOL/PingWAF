@@ -4857,20 +4857,31 @@ defaults to `true`. `allow_private_network` defaults to `false`; when migration
 `000133` first adds the column, existing non-managed providers are backfilled
 with `true` so upgrades keep their previously unconditional private-network
 access explicit, while the built-in managed provider stays `false` and re-running
-the migration never overwrites a later opt-out. Old configuration snapshots
+the migration while the column exists never overwrites a later opt-out.
+Migration `000133` `down` is destructive: it drops the column and discards
+opt-outs, so a subsequent `up` re-backfills non-managed rows to `true` and
+down/up rollback does not preserve `false` values. Old configuration snapshots
 that omit the column restore with `true` for new rows (or keep the live row's
 value). Private-network access is applied consistently to discovery, token
 exchange and JWKS on the legacy portal external OIDC path; it does not alter
 site OIDC data-plane clients. Link-local, cloud metadata and special-use
 addresses (including `0.0.0.0/8`, `192.0.0.0/24`, TEST-NET ranges,
-`198.18.0.0/15`, `240.0.0.0/4`, IPv6 documentation/benchmarking/ORCHID ranges,
-multicast and link-local) stay blocked even when it is enabled. `issuer`
-address literals require `allow_private_network` when private, and the shared
-OIDC client validates the configured issuer plus every discovery endpoint
-(authorization, token, JWKS) with the same policy before connecting, in
-addition to the connection-time DNS resolver validation and IP pinning. For
-the legacy portal external OIDC path, HTTP endpoints remain loopback-only even
-when the issuer is loopback HTTP (`allow_insecure_http`).
+`198.18.0.0/15`, `240.0.0.0/4`, `2001::/32` Teredo, `2001:db8::/32` and
+benchmarking/ORCHID/documentation IPv6 ranges, `2002::/16` 6to4, `fec0::/10`
+site-local, multicast and link-local) stay blocked even when it is enabled.
+NAT64 addresses (`64:ff9b::/96` and `64:ff9b:1::/48`) are decoded using
+RFC 6052 placement and the embedded IPv4 address is checked with the same
+policy (metadata stays blocked, private IPv4 requires opt-in, malformed
+embeddings fail closed). `issuer` address literals
+require `allow_private_network` when private, and the shared OIDC client
+validates the configured issuer plus every discovery endpoint (authorization,
+token, JWKS) with the same policy before connecting, in addition to the
+connection-time DNS resolver validation and IP pinning. For the legacy portal
+external OIDC path (`loopback_only_http = true`), HTTP endpoints remain
+loopback-only even when the issuer is loopback HTTP (`allow_insecure_http`);
+Console OIDC and the auth-center OIDC plugin keep their explicit
+`allow_insecure_http` behavior for non-loopback hosts while still enforcing the
+private-network and special-address policy.
 
 **Request:**
 ```json
@@ -5962,7 +5973,8 @@ canonical console origin; the callback URL is
 `{origin}/api/v1/auth/oidc/{provider_id}/callback`. Console OIDC provider
 issuers default to HTTPS and reject private/link-local hosts unless
 `allow_private_network` is explicitly enabled; `allow_insecure_http` is a
-development-only switch.
+development-only switch that permits non-loopback HTTP endpoints when enabled
+(subject to the private-network and special-address policy).
 
 ### GET /settings/proxy
 
@@ -7354,9 +7366,13 @@ enabled, cloud metadata endpoints (including `169.254.169.254`,
 `100.100.100.200`, `192.0.0.192`, `fd00:ec2::254`, `fd20:ce::254` and their
 IPv4-mapped forms) and special-use ranges (`0.0.0.0/8`, `192.0.0.0/24`,
 `192.0.2.0/24`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`,
-`240.0.0.0/4`, `2001:db8::/32`, benchmarking/documentation/ORCHID IPv6
-ranges, multicast and link-local) are always rejected; RFC 1918, loopback,
-CGNAT and IPv6 ULA remain opt-in private ranges.
+`240.0.0.0/4`, `2001::/32` Teredo, `2001:db8::/32` and
+benchmarking/ORCHID/documentation IPv6 ranges, `2002::/16` 6to4, `fec0::/10`
+site-local, multicast and link-local) are always rejected; RFC 1918, loopback,
+CGNAT and IPv6 ULA remain opt-in private ranges. NAT64 addresses (`64:ff9b::/96`
+and `64:ff9b:1::/48`) are decoded per RFC 6052 and checked as their embedded
+IPv4 address (metadata remains blocked, private IPv4 needs opt-in, invalid
+embeddings fail closed).
 
 The authentication-center tables (`auth_center_settings`, `auth_providers`,
 `auth_provider_bindings`, `auth_binding_secrets`, `auth_center_flows`,
@@ -7459,8 +7475,10 @@ Create a provider. Requires `name` (trimmed, 1-128 characters, unique; the
 reserved unified-auth name is rejected), `kind` (currently `oidc`) and `config`
 validated by the plugin. OIDC config accepts `issuer` (required, https unless
 explicitly allowed), `allow_private_network` (default false) and
-`allow_insecure_http` (default false; requires private-network opt-in); private
-or link-local targets are rejected unless explicitly allowed.
+`allow_insecure_http` (default false; requires private-network opt-in; permits
+non-loopback HTTP endpoints when enabled, subject to the private-network and
+special-address policy); private or link-local targets are rejected unless
+explicitly allowed.
 
 ### GET /auth-center/providers/{provider_id}
 

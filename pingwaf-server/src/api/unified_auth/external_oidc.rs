@@ -55,6 +55,7 @@ fn external_provider_client_config(
         client_id: provider.client_id.clone(),
         client_secret: provider.client_secret.clone(),
         allow_insecure_http: is_loopback_http_url(&provider.issuer),
+        loopback_only_http: true,
         allow_private_network: provider.allow_private_network,
     }
 }
@@ -355,6 +356,7 @@ async fn external_oidc_callback_inner(
         &discovery,
         config.allow_private_network,
         config.allow_insecure_http,
+        config.loopback_only_http,
     )
     .await
     {
@@ -449,12 +451,17 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        assert!(
-            !external_provider_client_config(&provider).allow_private_network
-        );
+        let config = external_provider_client_config(&provider);
+        assert!(!config.allow_private_network);
+        assert!(config.loopback_only_http);
         provider.allow_private_network = true;
-        assert!(
-            external_provider_client_config(&provider).allow_private_network
-        );
+        let config = external_provider_client_config(&provider);
+        assert!(config.allow_private_network);
+        assert!(config.loopback_only_http);
+
+        provider.issuer = "http://127.0.0.1:8080".to_string();
+        let config = external_provider_client_config(&provider);
+        assert!(config.allow_insecure_http);
+        assert!(config.loopback_only_http);
     }
 }

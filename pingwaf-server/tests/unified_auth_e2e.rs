@@ -1252,6 +1252,74 @@ async fn unified_auth_end_to_end_and_negative_security_cases() {
     assert_eq!(ext_claims["email"], json!("alice@example.com"));
     assert_eq!(ext_claims["groups"], json!(["team-a", "admins"]));
 
+    // Revoking private-network access must reject the loopback/private IdP on
+    // both the start and callback HTTP paths (an in-flight state included),
+    // without reaching the upstream endpoints; restoring the opt-in succeeds.
+    let start_before_revoke = external_start(&portal).await;
+    let callback_before_revoke =
+        stub_callback_url(&http, &start_before_revoke.authorize_url, None)
+            .await;
+    let revoke_private = admin_call(
+        &api,
+        &admin_token,
+        Method::PUT,
+        &format!("/oidc/providers/{provider_id}"),
+        Some(json!({"allow_private_network": false})),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        revoke_private.status,
+        "revoke private network: {}",
+        revoke_private.text()
+    );
+    assert_eq!(revoke_private.json()["allow_private_network"], json!(false));
+    let blocked_start = call(
+        &portal,
+        Method::GET,
+        "/login/oidc/start?next=/",
+        vec![],
+        axum::body::Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::BAD_GATEWAY,
+        blocked_start.status,
+        "start must reject a loopback IdP without private-network opt-in"
+    );
+    assert!(blocked_start.text().contains("OIDC discovery failed"));
+    let blocked_callback = portal_callback(
+        &portal,
+        &callback_before_revoke,
+        &start_before_revoke.state_cookie,
+    )
+    .await;
+    assert_eq!(
+        StatusCode::BAD_GATEWAY,
+        blocked_callback.status,
+        "callback must reject a loopback IdP without private-network opt-in"
+    );
+    assert!(blocked_callback.text().contains("OIDC discovery failed"));
+    let restore_private = admin_call(
+        &api,
+        &admin_token,
+        Method::PUT,
+        &format!("/oidc/providers/{provider_id}"),
+        Some(json!({"allow_private_network": true})),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        restore_private.status,
+        "restore private network: {}",
+        restore_private.text()
+    );
+    assert_eq!(restore_private.json()["allow_private_network"], json!(true));
+    let (restored_cb, restored_session, _) =
+        external_login(&http, &portal, None).await;
+    assert_eq!(StatusCode::SEE_OTHER, restored_cb.status);
+    assert!(!restored_session.is_empty());
+
     // Tampered / missing state cookie are rejected; valid state is consumed
     // once and the callback clears its state cookie on failure and replay.
     let start = external_start(&portal).await;

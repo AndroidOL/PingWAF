@@ -5,6 +5,10 @@
 //! column is first added so upgrades keep working while re-running the SQL
 //! cannot overwrite an operator's later `false`; the built-in managed provider
 //! stays `false`. New providers default to false and must opt in explicitly.
+//!
+//! `down` is destructive: it drops the column and discards every operator
+//! opt-out. Running `up` again afterwards re-backfills all non-managed rows to
+//! `true`, so rollback (`down` then `up`) does not preserve `false` values.
 
 use sea_orm_migration::prelude::*;
 
@@ -39,6 +43,8 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        // Destructive: drops operator opt-outs; a later up re-backfills
+        // non-managed rows to true.
         let conn = manager.get_connection();
         conn.execute_unprepared(
             "ALTER TABLE oidc_providers \
@@ -153,6 +159,40 @@ mod tests {
             .try_get::<i64>("", "count")
             .unwrap();
         assert_eq!(remaining, 0);
+
+        // down -> up is intentionally destructive for this security setting:
+        // the dropped column loses the operator opt-out and the new column is
+        // backfilled again (managed provider stays false).
+        Migration.up(&manager).await.unwrap();
+        let rows = txn
+            .query_all(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT id::text AS id, allow_private_network
+                 FROM oidc_providers ORDER BY id",
+            ))
+            .await
+            .unwrap();
+        let legacy = rows
+            .iter()
+            .find(|row| {
+                row.try_get::<String>("", "id").unwrap()
+                    == "00000000-0000-4000-8000-000000000001"
+            })
+            .unwrap();
+        assert!(
+            legacy.try_get::<bool>("", "allow_private_network").unwrap(),
+            "down/up re-backfills non-managed providers"
+        );
+        let builtin = rows
+            .iter()
+            .find(|row| {
+                row.try_get::<String>("", "id").unwrap()
+                    == "9e770000-0000-4000-8000-0000000000a1"
+            })
+            .unwrap();
+        assert!(!builtin
+            .try_get::<bool>("", "allow_private_network")
+            .unwrap());
         txn.rollback().await.unwrap();
     }
 }

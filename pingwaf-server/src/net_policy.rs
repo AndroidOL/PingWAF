@@ -42,17 +42,59 @@ fn ipv6_special_use(ip: Ipv6Addr) -> bool {
     if ipv4_compatible {
         return true;
     }
-    // 100::/64 discard-only, 2001:2::/48 benchmarking, 2001:db8::/32
-    // documentation, 2001:10::/28 and 2001:20::/28 ORCHID, 3fff::/20
-    // documentation.
+    // 100::/64 discard-only, 2001::/32 Teredo, 2001:2::/48 benchmarking,
+    // 2001:db8::/32 documentation, 2001:10::/28 and 2001:20::/28 ORCHID,
+    // 2002::/16 6to4, 3fff::/20 documentation, and fec0::/10 deprecated
+    // site-local. 6to4/Teredo tunnel endpoints cannot be safely reduced to a
+    // plain destination here, so they are always rejected.
     (segments[0] == 0x0100
         && segments[1] == 0
         && segments[2] == 0
         && segments[3] == 0)
+        || (segments[0] == 0x2001 && segments[1] == 0)
         || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0)
         || (segments[0] == 0x2001 && segments[1] == 0x0db8)
         || (segments[0] == 0x2001 && (0x0010..=0x002f).contains(&segments[1]))
+        || segments[0] == 0x2002
         || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
+        || (segments[0] & 0xffc0) == 0xfec0
+}
+
+/// Extracts an IPv4 address embedded in a NAT64 prefix using RFC 6052
+/// placement. `Err(())` means the prefix matched but the encoding is invalid
+/// (for example the /48 local-use form has a non-zero `u` octet), so callers
+/// must fail closed rather than treating it as an ordinary IPv6 destination.
+fn nat64_embedded_ipv4(ip: Ipv6Addr) -> Option<Result<Ipv4Addr, ()>> {
+    let segments = ip.segments();
+    if segments[0] != 0x0064 || segments[1] != 0xff9b {
+        return None;
+    }
+    // 64:ff9b::/96: IPv4 is the final 32 bits.
+    if segments[2..6].iter().all(|segment| *segment == 0) {
+        let octets = [
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        ];
+        return Some(Ok(Ipv4Addr::from(octets)));
+    }
+    // 64:ff9b:1::/48: prefix 48 bits, IPv4 high 16 bits, zero `u` octet,
+    // IPv4 low 16 bits, then suffix.
+    if segments[2] == 0x0001 {
+        let u_octet = (segments[4] >> 8) as u8;
+        if u_octet != 0 {
+            return Some(Err(()));
+        }
+        let octets = [
+            (segments[3] >> 8) as u8,
+            segments[3] as u8,
+            (segments[4] & 0x00ff) as u8,
+            (segments[5] >> 8) as u8,
+        ];
+        return Some(Ok(Ipv4Addr::from(octets)));
+    }
+    None
 }
 
 /// Addresses reserved for special purposes outside private-network opt-in.
@@ -113,6 +155,17 @@ fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
 
 /// Validates one resolved address against the identity provider egress policy.
 pub fn validate_ip(ip: IpAddr, allow_private: bool) -> Result<(), String> {
+    if let IpAddr::V6(v6) = ip {
+        if let Some(embedded) = nat64_embedded_ipv4(v6) {
+            return match embedded {
+                Ok(v4) => validate_ip(IpAddr::V4(v4), allow_private),
+                Err(()) => {
+                    Err("resolved NAT64 address has an invalid IPv4 embedding"
+                        .to_string())
+                },
+            };
+        }
+    }
     if is_special_use_ip(ip) || is_cloud_metadata_ip(ip) {
         return Err(
             "resolved address is link-local, cloud metadata or otherwise special"
@@ -305,10 +358,15 @@ mod tests {
             "::",
             "100::1",
             "2001:2::1",
+            "2001::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
             "2001:db8::1",
             "2001:10::1",
             "2001:20::1",
+            "2002:a9fe:a9fe::1",
             "3fff::1",
+            "fec0::1",
+            "feff::1",
             "::10.0.0.1",
             "::ffff:192.0.2.1",
             "::ffff:198.18.0.1",
@@ -358,6 +416,47 @@ mod tests {
             let ip: IpAddr = raw.parse().unwrap();
             assert!(validate_ip(ip, false).is_ok(), "{raw} should be public");
         }
+    }
+
+    #[test]
+    fn transition_prefixes_reject_tunnel_addresses() {
+        for raw in [
+            "2002:0a00:0005::1",
+            "2002:a9fe:a9fe::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "fec0::1",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                validate_ip(ip, false).is_err(),
+                "{raw} must be rejected by default"
+            );
+            assert!(validate_ip(ip, true).is_err());
+        }
+    }
+
+    #[test]
+    fn nat64_addresses_apply_embedded_ipv4_policy() {
+        // Metadata stays blocked whether or not private networking is opted in.
+        for raw in ["64:ff9b::a9fe:a9fe", "64:ff9b:1:a9fe:a9:fe00::"] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(validate_ip(ip, false).is_err(), "{raw} metadata");
+            assert!(validate_ip(ip, true).is_err(), "{raw} metadata");
+        }
+        // Private embedded IPv4 follows the opt-in policy.
+        for raw in ["64:ff9b::a00:5", "64:ff9b:1:a00:0:500::"] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(validate_ip(ip, false).is_err(), "{raw} needs opt-in");
+            assert!(validate_ip(ip, true).is_ok(), "{raw} should be opt-in");
+        }
+        // Public IPv4 embedded in NAT64 remains reachable.
+        assert!(validate_ip("64:ff9b::808:808".parse().unwrap(), false).is_ok());
+        assert!(validate_ip("64:ff9b:1:808:8:800::".parse().unwrap(), false)
+            .is_ok());
+        // A non-zero RFC 6052 `u` octet is malformed and must fail closed.
+        assert!(
+            validate_ip("64:ff9b:1:0:100:0::".parse().unwrap(), true).is_err()
+        );
     }
 
     #[test]

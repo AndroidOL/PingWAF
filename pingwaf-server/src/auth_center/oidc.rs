@@ -226,6 +226,7 @@ impl AuthProviderPlugin for OidcPlugin {
             client_id,
             client_secret,
             allow_insecure_http: allow_insecure,
+            loopback_only_http: false,
             allow_private_network: allow_private,
         };
         let discovery = oidc::discover_config(&client)
@@ -318,9 +319,10 @@ impl AuthProviderPlugin for OidcPlugin {
             .get("id_token")
             .and_then(Value::as_str)
             .ok_or_else(|| "OIDC provider returned no id_token".to_string())?;
-        let jwks = oidc::fetch_jwks(&discovery, allow_private, allow_insecure)
-            .await
-            .map_err(|err| format!("OIDC JWKS fetch failed: {err}"))?;
+        let jwks =
+            oidc::fetch_jwks(&discovery, allow_private, allow_insecure, false)
+                .await
+                .map_err(|err| format!("OIDC JWKS fetch failed: {err}"))?;
         let claims =
             oidc::validate_id_token_config(&client, &jwks, id_token, ctx.nonce)
                 .map_err(|err| format!("OIDC ID token rejected: {err}"))?;
@@ -380,6 +382,7 @@ fn client_config(
         allow_private_network: provider["allow_private_network"]
             .as_bool()
             .unwrap_or(false),
+        loopback_only_http: false,
     }
 }
 
@@ -593,6 +596,38 @@ mod tests {
                 &json!({"issuer": "https://u:p@idp.example.com"})
             )
             .is_err());
+    }
+
+    #[test]
+    fn remote_http_provider_config_keeps_insecure_http_behavior() {
+        let p = plugin();
+        let provider = p
+            .validate_provider_config(&json!({
+                "issuer": "http://internal-idp.example",
+                "allow_private_network": true,
+                "allow_insecure_http": true
+            }))
+            .unwrap();
+        let binding = p
+            .validate_binding_config(&binding_config(), &BTreeMap::new())
+            .unwrap();
+        let secrets = BTreeMap::from([(
+            "client_secret".to_string(),
+            "secret".to_string(),
+        )]);
+        let config = client_config(&provider, &binding, &secrets);
+        assert!(!config.loopback_only_http);
+        assert!(config.allow_insecure_http);
+        assert!(config.allow_private_network);
+        let discovery = oidc::Discovery {
+            issuer: "http://internal-idp.example".into(),
+            authorization_endpoint: "http://internal-idp.example/authorize"
+                .into(),
+            token_endpoint: "http://internal-idp.example/token".into(),
+            jwks_uri: "http://internal-idp.example/jwks".into(),
+            end_session_endpoint: None,
+        };
+        oidc::validate_discovery_endpoints(&config, &discovery).unwrap();
     }
 
     #[test]

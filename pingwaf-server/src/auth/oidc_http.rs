@@ -5,9 +5,10 @@
 //! IP pinning, proxy/redirect suppression, timeouts and response size limits
 //! stay under PingWAF control.
 
+use std::error::Error as StdError;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use openidconnect::{AsyncHttpClient, HttpRequest, HttpResponse};
@@ -18,30 +19,42 @@ use crate::net_policy;
 pub const MAX_RESPONSE_BYTES: usize = 1_048_576;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn reqwest_error_message(context: &str, error: &reqwest::Error) -> String {
-    let mut message = format!("{context}: {error}");
-    let mut source = std::error::Error::source(error);
-    while let Some(cause) = source {
-        let detail = cause.to_string();
-        if !detail.is_empty() && !message.contains(&detail) {
-            message.push_str(": ");
-            message.push_str(&detail);
-        }
-        source = cause.source();
-    }
-    message
-}
-
+/// Structured adapter error. Transport errors keep the real `reqwest::Error`
+/// as their source (with URL stripped via `without_url` so query parameters,
+/// credentials or other request details never leak into logs), while protocol
+/// policy/response failures use explicit variants with safe static messages.
 #[derive(Debug)]
-pub struct OidcHttpError(pub String);
+pub enum OidcHttpError {
+    Request(reqwest::Error),
+    ResponseRead(reqwest::Error),
+    InvalidRequest(String),
+    InvalidResponse(String),
+    ResponseTooLarge,
+}
 
 impl std::fmt::Display for OidcHttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Request(_) => f.write_str("OIDC request failed"),
+            Self::ResponseRead(_) => f.write_str("OIDC response read failed"),
+            Self::InvalidRequest(message) | Self::InvalidResponse(message) => {
+                f.write_str(message)
+            },
+            Self::ResponseTooLarge => f.write_str("OIDC response is too large"),
+        }
     }
 }
 
-impl std::error::Error for OidcHttpError {}
+impl StdError for OidcHttpError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Request(source) | Self::ResponseRead(source) => Some(source),
+            Self::InvalidRequest(_)
+            | Self::InvalidResponse(_)
+            | Self::ResponseTooLarge => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct OidcHttpPolicy {
@@ -96,17 +109,29 @@ pub fn validate_endpoint_url(
     Ok(url)
 }
 
+/// Stateless controlled HTTP client for `openidconnect`/`oauth2`.
+///
+/// The client only holds the `net_policy`-backed `reqwest::Client` and URL
+/// policy; it keeps no cross-request status/body state, so concurrent calls
+/// cannot interfere with each other. Callers that need response metadata for
+/// a single sequential protocol operation (Token Exchange status, JWKS body)
+/// use an operation-scoped [`OidcHttpOperation`] created per request/attempt.
 pub struct OidcHttpClient {
     client: reqwest::Client,
     policy: OidcHttpPolicy,
-    last_status: Arc<Mutex<Option<reqwest::StatusCode>>>,
-    last_body: Arc<Mutex<Option<Vec<u8>>>>,
-    capture_body: bool,
 }
 
 impl OidcHttpClient {
     pub fn new(policy: OidcHttpPolicy) -> Result<Self, String> {
         Self::with_timeout(policy, REQUEST_TIMEOUT)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_timeout_for_test(
+        policy: OidcHttpPolicy,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::with_timeout(policy, timeout)
     }
 
     fn with_timeout(
@@ -117,119 +142,79 @@ impl OidcHttpClient {
             policy.allow_private_network,
             timeout,
         )?;
-        Ok(Self {
-            client,
-            policy,
-            last_status: Arc::new(Mutex::new(None)),
-            last_body: Arc::new(Mutex::new(None)),
-            capture_body: false,
-        })
-    }
-
-    /// Builds a client that also retains the last response body so callers
-    /// can apply PingWAF-specific checks (for example `key_ops` filtering on
-    /// JWKS keys) without issuing a second request.
-    pub fn new_capturing(policy: OidcHttpPolicy) -> Result<Self, String> {
-        let mut client = Self::new(policy)?;
-        client.capture_body = true;
-        Ok(client)
-    }
-
-    pub fn last_status(&self) -> Option<reqwest::StatusCode> {
-        *self
-            .last_status
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    pub fn take_last_body(&self) -> Option<Vec<u8>> {
-        self.last_body
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-    }
-
-    fn set_last_status(&self, status: Option<reqwest::StatusCode>) {
-        *self
-            .last_status
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = status;
-    }
-
-    fn set_last_body(&self, body: &[u8]) {
-        if !self.capture_body {
-            return;
-        }
-        *self
-            .last_body
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(body.to_vec());
+        Ok(Self { client, policy })
     }
 
     async fn execute(
         &self,
         request: HttpRequest,
     ) -> Result<HttpResponse, OidcHttpError> {
-        self.set_last_status(None);
-        let method = reqwest::Method::from_bytes(
-            request.method().as_str().as_bytes(),
-        )
-        .map_err(|_| OidcHttpError("OIDC request method invalid".into()))?;
+        let method =
+            reqwest::Method::from_bytes(request.method().as_str().as_bytes())
+                .map_err(|_| {
+                OidcHttpError::InvalidRequest(
+                    "OIDC request method invalid".into(),
+                )
+            })?;
         let raw_url = request.uri().to_string();
         let validated =
             validate_endpoint_url(&raw_url, self.policy, "request URL")
-                .map_err(OidcHttpError)?;
-        let url = reqwest::Url::parse(validated.as_str())
-            .map_err(|_| OidcHttpError("OIDC request URL invalid".into()))?;
+                .map_err(OidcHttpError::InvalidRequest)?;
+        let url = reqwest::Url::parse(validated.as_str()).map_err(|_| {
+            OidcHttpError::InvalidRequest("OIDC request URL invalid".into())
+        })?;
         let mut builder = self.client.request(method, url);
         for (name, value) in request.headers() {
             let header_name = reqwest::header::HeaderName::from_bytes(
                 name.as_str().as_bytes(),
             )
-            .map_err(|_| OidcHttpError("OIDC request header invalid".into()))?;
+            .map_err(|_| {
+                OidcHttpError::InvalidRequest(
+                    "OIDC request header invalid".into(),
+                )
+            })?;
             let header_value =
                 reqwest::header::HeaderValue::from_bytes(value.as_bytes())
                     .map_err(|_| {
-                        OidcHttpError("OIDC request header invalid".into())
+                        OidcHttpError::InvalidRequest(
+                            "OIDC request header invalid".into(),
+                        )
                     })?;
             builder = builder.header(header_name, header_value);
         }
-        let response =
-            builder
-                .body(request.into_body())
-                .send()
-                .await
-                .map_err(|err| {
-                    OidcHttpError(reqwest_error_message(
-                        "OIDC request failed",
-                        &err,
-                    ))
-                })?;
+        let response = builder
+            .body(request.into_body())
+            .send()
+            .await
+            .map_err(|error| OidcHttpError::Request(error.without_url()))?;
         let status = response.status();
-        self.set_last_status(Some(status));
         let mut headers = openidconnect::http::HeaderMap::new();
         for (name, value) in response.headers() {
             let header_name = openidconnect::http::HeaderName::from_bytes(
                 name.as_str().as_bytes(),
             )
             .map_err(|_| {
-                OidcHttpError("OIDC response header invalid".into())
+                OidcHttpError::InvalidResponse(
+                    "OIDC response header invalid".into(),
+                )
             })?;
             let header_value =
                 openidconnect::http::HeaderValue::from_bytes(value.as_bytes())
                     .map_err(|_| {
-                        OidcHttpError("OIDC response header invalid".into())
+                        OidcHttpError::InvalidResponse(
+                            "OIDC response header invalid".into(),
+                        )
                     })?;
             headers.append(header_name, header_value);
         }
         let body = limited_body(response).await?;
-        self.set_last_body(&body);
         let mut output = HttpResponse::new(body);
         *output.status_mut() =
             openidconnect::http::StatusCode::from_u16(status.as_u16())
                 .map_err(|_| {
-                    OidcHttpError("OIDC response status invalid".into())
+                    OidcHttpError::InvalidResponse(
+                        "OIDC response status invalid".into(),
+                    )
                 })?;
         *output.headers_mut() = headers;
         Ok(output)
@@ -240,11 +225,13 @@ async fn limited_body(
     mut response: reqwest::Response,
 ) -> Result<Vec<u8>, OidcHttpError> {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|err| {
-        OidcHttpError(reqwest_error_message("OIDC response read failed", &err))
-    })? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| OidcHttpError::ResponseRead(error.without_url()))?
+    {
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err(OidcHttpError("response is too large".into()));
+            return Err(OidcHttpError::ResponseTooLarge);
         }
         body.extend_from_slice(&chunk);
     }
@@ -262,9 +249,119 @@ impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
     }
 }
 
+/// Operation-scoped adapter wrapper for callers that need the last response
+/// status (single Token Exchange attempt) or body (single JWKS fetch).
+///
+/// Create a fresh instance for every request/attempt; state is local to this
+/// instance and is never shared with another operation. Keep the instance
+/// private to one sequential protocol call chain (not concurrently shared).
+/// The type is verified by adapter tests here and will be wired into the
+/// Token Exchange / JWKS flows by the subsequent protocol migration PR.
+#[allow(dead_code)]
+pub(crate) struct OidcHttpOperation {
+    client: OidcHttpClient,
+    last_status: Mutex<Option<u16>>,
+    last_body: Mutex<Option<Vec<u8>>>,
+    capture_body: bool,
+}
+
+#[allow(dead_code)]
+impl OidcHttpOperation {
+    pub(crate) fn new(policy: OidcHttpPolicy) -> Result<Self, String> {
+        Self::with_timeout(policy, REQUEST_TIMEOUT, false)
+    }
+
+    pub(crate) fn new_capturing(
+        policy: OidcHttpPolicy,
+    ) -> Result<Self, String> {
+        Self::with_timeout(policy, REQUEST_TIMEOUT, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_timeout_for_test(
+        policy: OidcHttpPolicy,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::with_timeout(policy, timeout, false)
+    }
+
+    fn with_timeout(
+        policy: OidcHttpPolicy,
+        timeout: Duration,
+        capture_body: bool,
+    ) -> Result<Self, String> {
+        let client = OidcHttpClient::with_timeout(policy, timeout)?;
+        Ok(Self {
+            client,
+            last_status: Mutex::new(None),
+            last_body: Mutex::new(None),
+            capture_body,
+        })
+    }
+
+    pub(crate) fn last_status(&self) -> Option<u16> {
+        *self
+            .last_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn take_last_body(&self) -> Option<Vec<u8>> {
+        self.last_body
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    fn reset(&self) {
+        *self
+            .last_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .last_body
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    async fn execute(
+        &self,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, OidcHttpError> {
+        self.reset();
+        let response = self.client.execute(request).await?;
+        let status = response.status().as_u16();
+        *self
+            .last_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
+        if self.capture_body {
+            *self
+                .last_body
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(response.body().clone());
+        }
+        Ok(response)
+    }
+}
+
+#[allow(dead_code)]
+impl<'c> AsyncHttpClient<'c> for OidcHttpOperation {
+    type Error = OidcHttpError;
+    type Future = Pin<
+        Box<dyn Future<Output = Result<HttpResponse, Self::Error>> + Send + 'c>,
+    >;
+
+    fn call(&'c self, request: HttpRequest) -> Self::Future {
+        Box::pin(async move { self.execute(request).await })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Instant;
 
     use axum::body::Bytes;
@@ -280,6 +377,16 @@ mod tests {
             allow_private_network,
             loopback_only_http: false,
         }
+    }
+
+    fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+        let mut parts = vec![error.to_string()];
+        let mut source = error.source();
+        while let Some(cause) = source {
+            parts.push(cause.to_string());
+            source = cause.source();
+        }
+        parts.join(": ")
     }
 
     fn get_request(url: String) -> HttpRequest {
@@ -322,7 +429,7 @@ mod tests {
         );
         let base = spawn_mock(app).await;
         let client =
-            OidcHttpClient::new_capturing(loopback_policy(true)).unwrap();
+            OidcHttpOperation::new_capturing(loopback_policy(true)).unwrap();
         let mut request = HttpRequest::new(b"payload".to_vec());
         *request.method_mut() = Method::POST;
         *request.uri_mut() = format!("{base}/echo").parse().unwrap();
@@ -340,10 +447,7 @@ mod tests {
         );
         let expected_body = b"POST|request-value|payload".to_vec();
         assert_eq!(response.body(), &expected_body);
-        assert_eq!(
-            client.last_status().map(|status| status.as_u16()),
-            Some(201)
-        );
+        assert_eq!(client.last_status(), Some(201));
         assert_eq!(client.take_last_body(), Some(expected_body));
         assert_eq!(client.take_last_body(), None);
     }
@@ -361,7 +465,7 @@ mod tests {
             }),
         );
         let base = spawn_mock(app).await;
-        let client = OidcHttpClient::new(loopback_policy(true)).unwrap();
+        let client = OidcHttpOperation::new(loopback_policy(true)).unwrap();
         let response = client
             .call(get_request(format!("{base}/error")))
             .await
@@ -375,10 +479,7 @@ mod tests {
             Some("7")
         );
         assert_eq!(response.body().as_slice(), b"upstream error");
-        assert_eq!(
-            client.last_status().map(|status| status.as_u16()),
-            Some(502)
-        );
+        assert_eq!(client.last_status(), Some(502));
         assert_eq!(client.take_last_body(), None);
     }
 
@@ -393,8 +494,14 @@ mod tests {
             .call(get_request(format!("http://{addr}/unreachable")))
             .await
             .unwrap_err();
-        assert!(err.0.contains("OIDC request failed"), "{err:?}");
-        assert_eq!(client.last_status(), None);
+        assert!(matches!(&err, OidcHttpError::Request(_)), "{err:?}");
+        assert!(err.to_string().contains("OIDC request failed"), "{err:?}");
+        let source = err.source().expect("reqwest source must be retained");
+        assert!(
+            source.downcast_ref::<reqwest::Error>().is_some(),
+            "source must be the original reqwest error"
+        );
+        assert!(!error_chain(&err).contains("unreachable"));
     }
 
     #[tokio::test]
@@ -407,7 +514,7 @@ mod tests {
             }),
         );
         let base = spawn_mock(app).await;
-        let client = OidcHttpClient::with_timeout(
+        let client = OidcHttpClient::with_timeout_for_test(
             loopback_policy(true),
             Duration::from_millis(100),
         )
@@ -420,13 +527,13 @@ mod tests {
         .await
         .expect("adapter timeout should fire before the test guard");
         let err = result.unwrap_err();
-        assert!(err.0.contains("OIDC request failed"), "{err:?}");
+        assert!(matches!(&err, OidcHttpError::Request(_)), "{err:?}");
+        assert!(err.to_string().contains("OIDC request failed"), "{err:?}");
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "request timeout took too long: {:?}",
             started.elapsed()
         );
-        assert_eq!(client.last_status(), None);
     }
 
     #[tokio::test]
@@ -441,7 +548,8 @@ mod tests {
             .call(get_request(format!("{base}/big")))
             .await
             .unwrap_err();
-        assert!(err.0.contains("too large"), "{err:?}");
+        assert!(matches!(&err, OidcHttpError::ResponseTooLarge), "{err:?}");
+        assert!(err.to_string().contains("too large"), "{err:?}");
     }
 
     #[tokio::test]
@@ -519,7 +627,7 @@ mod tests {
             .call(get_request(format!("{base}/probe")))
             .await
             .unwrap_err();
-        assert!(err.0.contains("private network"), "{err:?}");
+        assert!(err.to_string().contains("private network"), "{err:?}");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         let https_required = OidcHttpClient::new(OidcHttpPolicy {
@@ -532,7 +640,7 @@ mod tests {
             .call(get_request(format!("{base}/probe")))
             .await
             .unwrap_err();
-        assert!(err.0.contains("must use HTTPS"), "{err:?}");
+        assert!(err.to_string().contains("must use HTTPS"), "{err:?}");
 
         let metadata_blocked = OidcHttpClient::new(OidcHttpPolicy {
             allow_insecure_http: true,
@@ -546,7 +654,7 @@ mod tests {
             ))
             .await
             .unwrap_err();
-        assert!(err.0.contains("link-local"), "{err:?}");
+        assert!(err.to_string().contains("link-local"), "{err:?}");
 
         let loopback_only = OidcHttpClient::new(OidcHttpPolicy {
             allow_insecure_http: true,
@@ -558,7 +666,7 @@ mod tests {
             .call(get_request("http://example.com/token".to_string()))
             .await
             .unwrap_err();
-        assert!(err.0.contains("loopback HTTP"), "{err:?}");
+        assert!(err.to_string().contains("loopback HTTP"), "{err:?}");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
@@ -636,7 +744,14 @@ mod tests {
             .call(get_request(format!("http://{host}:{port}/probe")))
             .await
             .unwrap_err();
-        assert!(err.0.contains("private network"), "{err:?}");
+        assert!(matches!(&err, OidcHttpError::Request(_)), "{err:?}");
+        assert!(error_chain(&err).contains("private network"), "{err:?}");
+        assert!(
+            err.source()
+                .and_then(|source| source.downcast_ref::<reqwest::Error>())
+                .is_some_and(|source| source.url().is_none()),
+            "source URL must be stripped from adapter errors"
+        );
         assert_eq!(
             hits.load(Ordering::SeqCst),
             0,
@@ -720,6 +835,71 @@ mod tests {
             proxy_hits.load(Ordering::SeqCst),
             0,
             "adapter must not route through environment proxy"
+        );
+    }
+    #[tokio::test]
+    async fn transport_error_retains_source_without_exposing_url_or_secrets() {
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let client = OidcHttpClient::new(loopback_policy(true)).unwrap();
+        let url = format!(
+            "http://{addr}/token?access_token=top-secret&code=secret-code"
+        );
+        let err = client.call(get_request(url)).await.unwrap_err();
+        let OidcHttpError::Request(source) = &err else {
+            panic!("expected request error, got {err:?}");
+        };
+        assert!(source.url().is_none(), "request URL must be stripped");
+        let chain = error_chain(&err);
+        assert!(
+            !chain.contains("top-secret"),
+            "query secret leaked: {chain}"
+        );
+        assert!(
+            !chain.contains("secret-code"),
+            "query secret leaked: {chain}"
+        );
+        assert!(
+            !chain.contains("/token?"),
+            "request target leaked into error: {chain}"
+        );
+        assert!(
+            chain.contains("error sending request"),
+            "underlying reqwest source chain missing: {chain}"
+        );
+    }
+
+    #[tokio::test]
+    async fn operation_state_is_local_to_each_instance() {
+        let first_app =
+            Router::new().route("/one", get(|| async { "one-body" }));
+        let second_app = Router::new().route(
+            "/two",
+            get(|| async { (StatusCode::BAD_GATEWAY, "two-body") }),
+        );
+        let first_base = spawn_mock(first_app).await;
+        let second_base = spawn_mock(second_app).await;
+        let first =
+            OidcHttpOperation::new_capturing(loopback_policy(true)).unwrap();
+        let second =
+            OidcHttpOperation::new_capturing(loopback_policy(true)).unwrap();
+        let (first_response, second_response) = tokio::join!(
+            first.call(get_request(format!("{first_base}/one"))),
+            second.call(get_request(format!("{second_base}/two"))),
+        );
+        assert_eq!(first_response.unwrap().status().as_u16(), 200);
+        assert_eq!(second_response.unwrap().status().as_u16(), 502);
+        assert_eq!(first.last_status(), Some(200));
+        assert_eq!(second.last_status(), Some(502));
+        assert_eq!(
+            first.take_last_body().as_deref(),
+            Some(b"one-body".as_slice())
+        );
+        assert_eq!(
+            second.take_last_body().as_deref(),
+            Some(b"two-body".as_slice())
         );
     }
 }

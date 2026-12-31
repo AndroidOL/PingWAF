@@ -1730,11 +1730,7 @@ async fn login_page(
     let context =
         render_consumer_context(&loaded.binding, &loaded.flow.redirect_uri);
     let html = render_login_page(&loaded.provider, flow_token, "", &context);
-    html_response(
-        StatusCode::OK,
-        html,
-        Some(&loaded.flow.redirect_uri),
-    )
+    html_response(StatusCode::OK, html, Some(&loaded.flow.redirect_uri))
 }
 
 async fn login_submit(
@@ -2536,7 +2532,8 @@ mod tests {
     }
     #[test]
     fn login_page_consumer_context_is_escaped() {
-        let response = html_response(StatusCode::OK, "<html></html>".into(), None);
+        let response =
+            html_response(StatusCode::OK, "<html></html>".into(), None);
         assert_eq!(
             response
                 .headers()

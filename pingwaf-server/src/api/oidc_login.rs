@@ -311,7 +311,7 @@ async fn callback_legacy(
     if cookie_state != query_state {
         return Ok(login_error("state_mismatch").into_response());
     }
-    let provider = provider(&state, &provider_id).await?;
+    let provider = provider(&state, provider_id).await?;
     if !provider.enabled {
         return Ok(login_error("provider_disabled").into_response());
     }

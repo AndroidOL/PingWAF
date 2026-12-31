@@ -134,6 +134,20 @@ impl OidcHttpClient {
         Self::with_timeout(policy, timeout)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_lookup_for_test(
+        policy: OidcHttpPolicy,
+        timeout: Duration,
+        lookup: crate::net_policy::TestLookupFn,
+    ) -> Result<Self, String> {
+        let client = net_policy::build_http_client_with_lookup(
+            policy.allow_private_network,
+            timeout,
+            lookup,
+        )?;
+        Ok(Self { client, policy })
+    }
+
     fn with_timeout(
         policy: OidcHttpPolicy,
         timeout: Duration,
@@ -670,61 +684,9 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
-    async fn private_dns_hostname() -> Option<String> {
-        let mut candidates = vec!["localhost.localdomain".to_string()];
-        if let Ok(hosts) = std::fs::read_to_string("/etc/hosts") {
-            for line in hosts.lines() {
-                let line = line.split('#').next().unwrap_or_default();
-                let mut parts = line.split_whitespace();
-                let Some(ip_text) = parts.next() else {
-                    continue;
-                };
-                let Ok(ip) = ip_text.parse::<std::net::IpAddr>() else {
-                    continue;
-                };
-                if crate::net_policy::validate_ip(ip, false).is_ok() {
-                    continue;
-                }
-                for host in parts {
-                    if host.contains('.')
-                        && crate::net_policy::validate_host_literal(
-                            host, false, "test",
-                        )
-                        .is_ok()
-                    {
-                        candidates.push(host.to_string());
-                    }
-                }
-            }
-        }
-        for host in candidates {
-            if crate::net_policy::validate_host_literal(&host, false, "test")
-                .is_err()
-            {
-                continue;
-            }
-            let Ok(resolved) =
-                tokio::net::lookup_host((host.as_str(), 80)).await
-            else {
-                continue;
-            };
-            let addresses: Vec<_> = resolved.collect();
-            if !addresses.is_empty()
-                && addresses.iter().any(|addr| {
-                    crate::net_policy::validate_ip(addr.ip(), false).is_err()
-                })
-            {
-                return Some(host);
-            }
-        }
-        None
-    }
-
     #[tokio::test]
-    async fn hostname_resolving_to_private_is_rejected_before_network() {
-        let Some(host) = private_dns_hostname().await else {
-            return;
-        };
+    async fn dns_policy_rejects_private_mixed_and_failed_resolution_before_network(
+    ) {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_handler = hits.clone();
         let app = Router::new().route(
@@ -739,24 +701,136 @@ mod tests {
         );
         let base = spawn_mock(app).await;
         let port = Url::parse(&base).unwrap().port().unwrap();
-        let client = OidcHttpClient::new(loopback_policy(false)).unwrap();
-        let err = client
-            .call(get_request(format!("http://{host}:{port}/probe")))
+        let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let public = std::net::SocketAddr::from(([93, 184, 216, 34], 443));
+        let policy = OidcHttpPolicy {
+            allow_insecure_http: true,
+            allow_private_network: false,
+            loopback_only_http: false,
+        };
+
+        let private_lookup: crate::net_policy::TestLookupFn =
+            Arc::new(move |_| Ok(vec![loopback]));
+        let private_client = OidcHttpClient::with_lookup_for_test(
+            policy,
+            Duration::from_secs(2),
+            private_lookup,
+        )
+        .unwrap();
+        let err = private_client
+            .call(get_request(format!("http://private.test:{port}/probe")))
             .await
             .unwrap_err();
         assert!(matches!(&err, OidcHttpError::Request(_)), "{err:?}");
         assert!(error_chain(&err).contains("private network"), "{err:?}");
+
+        let mixed_lookup: crate::net_policy::TestLookupFn =
+            Arc::new(move |_| Ok(vec![public, loopback]));
+        let mixed_client = OidcHttpClient::with_lookup_for_test(
+            policy,
+            Duration::from_secs(2),
+            mixed_lookup,
+        )
+        .unwrap();
+        let err = mixed_client
+            .call(get_request(format!("http://mixed.test:{port}/probe")))
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, OidcHttpError::Request(_)), "{err:?}");
+        assert!(error_chain(&err).contains("private network"), "{err:?}");
+
+        let failure_lookup: crate::net_policy::TestLookupFn =
+            Arc::new(|_| Err("simulated DNS failure".into()));
+        let failure_client = OidcHttpClient::with_lookup_for_test(
+            policy,
+            Duration::from_secs(2),
+            failure_lookup,
+        )
+        .unwrap();
+        let err = failure_client
+            .call(get_request(format!("http://fail.test:{port}/probe")))
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, OidcHttpError::Request(_)), "{err:?}");
         assert!(
-            err.source()
-                .and_then(|source| source.downcast_ref::<reqwest::Error>())
-                .is_some_and(|source| source.url().is_none()),
-            "source URL must be stripped from adapter errors"
+            error_chain(&err).contains("simulated DNS failure"),
+            "{err:?}"
         );
         assert_eq!(
             hits.load(Ordering::SeqCst),
             0,
-            "private DNS answer must not reach the target"
+            "rejected DNS answers must never reach the target"
         );
+    }
+
+    #[tokio::test]
+    async fn dns_rebinding_revalidates_the_next_resolution_before_network() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_handler = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_handler.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_handler = calls.clone();
+        let port = addr.port();
+        let lookup: crate::net_policy::TestLookupFn = Arc::new(move |_| {
+            let call = calls_handler.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))])
+            } else {
+                Ok(vec![std::net::SocketAddr::from((
+                    [169, 254, 169, 254],
+                    443,
+                ))])
+            }
+        });
+        let client = OidcHttpClient::with_lookup_for_test(
+            OidcHttpPolicy {
+                allow_insecure_http: true,
+                allow_private_network: true,
+                loopback_only_http: false,
+            },
+            Duration::from_secs(2),
+            lookup,
+        )
+        .unwrap();
+        let url = format!("http://rebind.test:{port}/probe");
+        let first = client.call(get_request(url.clone())).await.unwrap();
+        assert_eq!(first.body().as_slice(), b"ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let err = client.call(get_request(url)).await.unwrap_err();
+        assert!(matches!(&err, OidcHttpError::Request(_)), "{err:?}");
+        let chain = error_chain(&err);
+        assert!(
+            chain.contains("link-local") || chain.contains("special"),
+            "rebound special address must be rejected: {chain}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "rebound resolution must be rejected before another network request"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

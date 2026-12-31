@@ -17,6 +17,10 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 pub(crate) static ENV_PROXY_TEST_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 
+#[cfg(test)]
+pub(crate) type TestLookupFn =
+    Arc<dyn Fn(&str) -> Result<Vec<SocketAddr>, String> + Send + Sync>;
+
 fn ipv4_special_use(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     a == 0 // 0.0.0.0/8 "this network"
@@ -283,13 +287,31 @@ impl std::error::Error for ResolverError {}
 
 struct GuardedResolver {
     allow_private: bool,
+    #[cfg(test)]
+    lookup: Option<TestLookupFn>,
 }
 
 impl Resolve for GuardedResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
         let allow_private = self.allow_private;
+        #[cfg(test)]
+        let lookup = self.lookup.clone();
         Box::pin(async move {
+            #[cfg(test)]
+            if let Some(lookup) = lookup {
+                let addrs = lookup(&host).map_err(|message| {
+                    Box::new(ResolverError(message))
+                        as Box<dyn std::error::Error + Send + Sync>
+                })?;
+                validate_resolved_addrs(&host, &addrs, allow_private).map_err(
+                    |message| {
+                        Box::new(ResolverError(message))
+                            as Box<dyn std::error::Error + Send + Sync>
+                    },
+                )?;
+                return Ok(Box::new(addrs.into_iter()) as Addrs);
+            }
             let addrs = resolve_host(&host, 0, allow_private).await.map_err(
                 |message| {
                     Box::new(ResolverError(message))
@@ -304,11 +326,11 @@ impl Resolve for GuardedResolver {
 /// Builds a no-redirect HTTP client whose DNS lookups are validated and pinned
 /// at connection time. Environment proxies are disabled: a proxy resolves the
 /// destination itself, which would bypass the connection-time IP policy.
-pub fn build_http_client(
-    allow_private: bool,
+fn build_http_client_with_resolver(
     timeout: Duration,
+    resolver: GuardedResolver,
 ) -> Result<reqwest::Client, String> {
-    let resolver = Arc::new(GuardedResolver { allow_private });
+    let resolver = Arc::new(resolver);
     reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
@@ -316,6 +338,35 @@ pub fn build_http_client(
         .dns_resolver(resolver)
         .build()
         .map_err(|_| "could not build HTTP client".to_string())
+}
+
+pub fn build_http_client(
+    allow_private: bool,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    build_http_client_with_resolver(
+        timeout,
+        GuardedResolver {
+            allow_private,
+            #[cfg(test)]
+            lookup: None,
+        },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn build_http_client_with_lookup(
+    allow_private: bool,
+    timeout: Duration,
+    lookup: TestLookupFn,
+) -> Result<reqwest::Client, String> {
+    build_http_client_with_resolver(
+        timeout,
+        GuardedResolver {
+            allow_private,
+            lookup: Some(lookup),
+        },
+    )
 }
 
 #[cfg(test)]

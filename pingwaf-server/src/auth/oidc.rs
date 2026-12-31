@@ -26,7 +26,10 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use url::Url;
 
-use super::oidc_http::{OidcHttpClient, OidcHttpOperation, OidcHttpPolicy};
+use super::oidc_http::{
+    authority_has_userinfo, raw_authority, OidcHttpClient, OidcHttpOperation,
+    OidcHttpPolicy,
+};
 use crate::models::console_oidc_provider;
 
 const CLOCK_SKEW_SECONDS: i64 = 60;
@@ -339,20 +342,8 @@ fn validate_redirect_uri(raw: &str) -> Result<RedirectUrl, OidcError> {
             "OIDC redirect URI must use http or https".into(),
         ));
     }
-    let prefix = format!("{}://", url.scheme());
-    let has_authority_prefix = raw
-        .get(..prefix.len())
-        .is_some_and(|value| value.eq_ignore_ascii_case(&prefix));
-    if !has_authority_prefix {
-        return Err(OidcError("Invalid OIDC redirect URI".into()));
-    }
-    let authority = raw
-        .get(prefix.len()..)
-        .and_then(|rest| rest.split(['/', '?', '#']).next())
-        .unwrap_or_default();
-    if authority.is_empty() {
-        return Err(OidcError("Invalid OIDC redirect URI".into()));
-    }
+    let authority = raw_authority(raw, url.scheme())
+        .ok_or_else(|| OidcError("Invalid OIDC redirect URI".into()))?;
     let host = url
         .host_str()
         .ok_or_else(|| OidcError("Invalid OIDC redirect URI".into()))?;
@@ -364,7 +355,10 @@ fn validate_redirect_uri(raw: &str) -> Result<RedirectUrl, OidcError> {
                 .into(),
         ));
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if authority_has_userinfo(authority)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return Err(OidcError(
             "OIDC redirect URI must not include credentials".into(),
         ));
@@ -2864,6 +2858,9 @@ mod tests {
         for (invalid, expected) in [
             ("https://app.example.com/callback#fragment", "fragment"),
             ("https://app.example.com/callback#", "fragment"),
+            ("https://@example.com/callback", "credentials"),
+            ("http://@localhost/callback", "credentials"),
+            ("https://:@example.com/callback", "credentials"),
             ("https://user:pass@app.example.com/callback", "credentials"),
             ("https://user@app.example.com/callback", "credentials"),
             ("ftp://app.example.com/callback", "http or https"),
@@ -2899,6 +2896,7 @@ mod tests {
         }
         for valid in [
             "https://app.example.com/callback?x=1",
+            "https://app.example.com/callback?email=user@example.com",
             "http://127.0.0.1:18082/callback",
             "http://localhost:8080/cb",
             "http://[::1]:8080/cb",

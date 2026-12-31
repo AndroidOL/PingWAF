@@ -63,6 +63,36 @@ pub struct OidcHttpPolicy {
     pub loopback_only_http: bool,
 }
 
+/// Returns the raw authority component after `scheme://`, stopping before
+/// path, query and fragment. Returns `None` when the explicit authority prefix
+/// is missing or the authority is empty.
+pub(crate) fn raw_authority<'a>(raw: &'a str, scheme: &str) -> Option<&'a str> {
+    let prefix = format!("{scheme}://");
+    if !raw
+        .get(..prefix.len())
+        .is_some_and(|value| value.eq_ignore_ascii_case(&prefix))
+    {
+        return None;
+    }
+    let authority = raw
+        .get(prefix.len()..)?
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority)
+    }
+}
+
+/// True when the raw authority contains the Userinfo delimiter `@`, including
+/// empty-username forms (`https://@host`) where URL parsers expose no username
+/// or password.
+pub(crate) fn authority_has_userinfo(authority: &str) -> bool {
+    authority.contains('@')
+}
+
 /// Validates an OIDC endpoint URL before it is sent through the controlled
 /// client. `openidconnect` may issue requests for URLs taken directly from a
 /// discovery document (for example the automatic JWKS fetch), so validating
@@ -94,7 +124,12 @@ pub fn validate_endpoint_url(
             "OIDC {label} must use HTTPS (HTTP requires allow_insecure_http)"
         ));
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    let authority = raw_authority(raw, url.scheme())
+        .ok_or_else(|| format!("OIDC {label} is not a valid URL"))?;
+    if authority_has_userinfo(authority)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return Err(format!("OIDC {label} must not include credentials"));
     }
     let host = url
@@ -943,6 +978,38 @@ mod tests {
             "adapter must not route through environment proxy"
         );
     }
+    #[test]
+    fn endpoint_url_rejects_userinfo_including_empty_username() {
+        let policy = OidcHttpPolicy {
+            allow_insecure_http: true,
+            allow_private_network: true,
+            loopback_only_http: false,
+        };
+        for invalid in [
+            "https://@example.com/token",
+            "http://@localhost/token",
+            "https://user:pass@example.com/token",
+            "https://user@example.com/token",
+            "https://%40@app.example.com/token",
+        ] {
+            let err = validate_endpoint_url(invalid, policy, "token_endpoint")
+                .unwrap_err();
+            assert!(err.contains("credentials"), "{invalid:?}: {err}");
+        }
+        for valid in [
+            "https://example.com/token",
+            "https://idp.example.com/token?email=user@example.com",
+            "http://127.0.0.1:8080/token",
+            "http://localhost:8080/token",
+            "http://[::1]:8080/token",
+        ] {
+            assert!(
+                validate_endpoint_url(valid, policy, "token_endpoint").is_ok(),
+                "{valid:?} should be accepted"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn transport_error_retains_source_without_exposing_url_or_secrets() {
         let listener =

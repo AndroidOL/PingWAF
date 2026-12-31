@@ -222,6 +222,7 @@ test('OIDC login through Auth Center completes, honors server redirect_after, an
   )
   expect(storedUser.email).toBe(binding.userEmail)
 
+  await page.getByRole('button', { name: 'Account settings' }).click()
   await page.getByRole('button', { name: 'Sign out' }).click()
   await expect(page).toHaveURL(/\/login$/)
   expect(

@@ -5,6 +5,7 @@ const executablePath = process.env.E2E_CHROMIUM_PATH ?? '/usr/bin/chromium'
 
 export default defineConfig({
   testDir: './specs',
+  testMatch: /console-auth-center.*\.spec\.ts/,
   outputDir: process.env.E2E_OUTPUT_DIR ?? './test-results-p2a-a5',
   timeout: 180_000,
   expect: { timeout: 25_000 },

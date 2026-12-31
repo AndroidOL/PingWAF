@@ -7369,11 +7369,15 @@ Binding secrets, the platform master secret and the ES256 signing key are sealed
 at rest with `PINGWAF_SECRET_KEY` (AES-256-GCM); each ciphertext is bound to its
 owning setting field or `(binding_id, field)` through AES-GCM associated data,
 and management input whose plaintext starts with the reserved `enc:v1:` prefix
-is rejected. Legacy plaintext rows remain readable, while storing or rotating
-secrets without the key is refused (fail closed). Changing or rotating
-`PINGWAF_SECRET_KEY` does not re-encrypt existing rows: previously sealed
-authentication-center values then fail to decrypt until the original key is
-restored, so keep the key backed up and stable. Provider plugins are built in: `oidc` (OpenID Connect discovery/ID token),
+is rejected. Legacy plaintext rows remain readable and are preserved for compatibility;
+they are not automatically encrypted/migrated, and while legacy plaintext
+settings material exists, updating unrelated settings fields may still
+succeed without the key. Creating or modifying a binding secret or platform
+signing material without the key is refused (fail closed) and never falls
+back to plaintext. Changing or rotating `PINGWAF_SECRET_KEY` does not re-encrypt
+existing rows: previously sealed authentication-center values then fail to
+decrypt until the original key is restored, so keep the key backed up and
+stable. Provider plugins are built in: `oidc` (OpenID Connect discovery/ID token),
 `oauth2` (authorization code + userinfo with configurable claim names) and
 `ldap` (credential form backed by bind/search against LDAPS or explicit
 `ldap://`/StartTLS). The OAuth2 plugin uses the Rust `oauth2` crate for

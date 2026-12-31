@@ -106,7 +106,7 @@ curl -sk -o /dev/null -w '%{http_code}\n' https://localhost:9080/healthz   # 期
 | `PINGWAF_ADMIN_BIND` / `PINGWAF_GRPC_BIND` | `0.0.0.0` / `127.0.0.1` | 控制台（9080）/gRPC（9090）发布地址。控制台默认发布到所有网卡，装完即可访问；请改为指定管理网地址，或用防火墙/反向代理限制，并在首次登录时改管理员口令。gRPC 默认仅环回，远程 agent 才需放开 |
 | `ADMIN_PASSWORD` | **无默认值（新库必填）** | 初始管理员口令；为空会让首次启动失败，而不是播种已知口令。安装器会生成随机口令并只打印一次；首次登录强制改密 |
 | `POSTGRES_PASSWORD` | `pingwaf`（开发回退） | PostgreSQL 口令；正式部署务必在 `.env` 设置随机值（compose 仍会回退到 `pingwaf`，安装器不生成该项） |
-| `PINGWAF_SECRET_KEY` | 未设置（密封功能必需） | 静态加密主密钥：加密通知渠道口令、AI Provider Key、备份目标凭据。**必须设为 32 字节随机值**；不设置则通知/AI/备份凭据明文入库，而认证中心 Secret/设置写入会 fail-closed 拒绝。安装器会生成（compose → `.env`；二进制 → `/etc/pingwaf/pingwaf.env` 0600）。无在线轮换，备份与轮换步骤见 [SECURITY.md](../../SECURITY.md#credentials-and-secrets) |
+| `PINGWAF_SECRET_KEY` | 未设置（密封功能必需） | 静态加密主密钥：加密通知渠道口令、AI Provider Key、备份目标凭据。**必须设为 32 字节随机值**；不设置则通知/AI/备份凭据明文入库。认证中心新增或修改 Binding Secret/签名材料时必须配置该 key，缺失时写入拒绝（fail-closed），不会降级为明文；历史明文仍可读取和兼容保留，但不会自动加密迁移（存在历史明文时，修改其他 Settings 字段仍可能成功）。安装器会生成（compose → `.env`；二进制 → `/etc/pingwaf/pingwaf.env` 0600）。无在线轮换，备份与轮换步骤见 [SECURITY.md](../../SECURITY.md#credentials-and-secrets) |
 | `PINGWAF_AUTH_CENTER_ADDR` | `127.0.0.1:9082` | 统一认证平台 OIDC Provider facade 与凭据登录页的环回监听地址，仅允许环回地址；同机多控制面实例必须分配不同地址。通过反向代理按平台 `public_url` 转发到该监听地址，禁止直接暴露公网 |
 | `PINGWAF_JWT_SECRET` | `change-me-in-production` | JWT 签名密钥，至少 16 字符（建议 `openssl rand -hex 32`）；占位符会在首启时替换为随机持久化值 |
 | `PINGWAF_ALLOW_REGISTRATION` | 代码默认 `true`（Compose 设为 `false`） | 是否允许自助注册；生产务必设为 `false` |
@@ -118,7 +118,7 @@ curl -sk -o /dev/null -w '%{http_code}\n' https://localhost:9080/healthz   # 期
 
 ### 5.1 统一认证平台（auth-center）部署说明
 
-- **密钥与数据持久化**：认证中心表（`auth_center_settings`、`auth_providers`、`auth_provider_bindings`、`auth_binding_secrets`、`auth_center_flows`、`auth_center_codes`）**不包含**在 `config-backups` 或配置版本快照中，必须纳入 PostgreSQL 级备份。短期 Flow/Code 保存明文 PKCE 状态、nonce 与过滤后 claims（TTL 内），数据库备份需按敏感数据保护。Binding Secret、平台 master secret 与 ES256 签名私钥使用 `PINGWAF_SECRET_KEY`（AES-256-GCM + 字段 AAD）密封；未配置该 key 时认证中心 Secret/设置写入 fail-closed，不会降级明文（历史明文仍可兼容读取）。`PINGWAF_SECRET_KEY` 必须独立备份并保持稳定：无在线轮换，丢失或变更后既有密文将无法解密，需恢复原 key。
+- **密钥与数据持久化**：认证中心表（`auth_center_settings`、`auth_providers`、`auth_provider_bindings`、`auth_binding_secrets`、`auth_center_flows`、`auth_center_codes`）**不包含**在 `config-backups` 或配置版本快照中，必须纳入 PostgreSQL 级备份。短期 Flow/Code 保存明文 PKCE 状态、nonce 与过滤后 claims（TTL 内），数据库备份需按敏感数据保护。Binding Secret、平台 master secret 与 ES256 签名私钥使用 `PINGWAF_SECRET_KEY`（AES-256-GCM + 字段 AAD）密封。新增或修改认证中心 Binding Secret/签名材料时必须配置该 key，缺失时写入拒绝（fail-closed），不会降级明文；历史明文数据仍可读取并兼容保留，但**不会**自动加密迁移；存在历史明文时，单纯修改其他 Settings 字段（如 `enabled`、`public_url`）仍可能成功。`PINGWAF_SECRET_KEY` 必须独立备份并保持稳定：无在线轮换，丢失或变更后既有密文将无法解密，需恢复原 key。
 - **监听与反向代理**：每个控制面实例在启动时无条件在 `PINGWAF_AUTH_CENTER_ADDR`（默认 `127.0.0.1:9082`，仅环回）启动监听；平台未启用时接口返回 `404`，启用后使用共享数据库配置生效。反向代理必须提供平台 `public_url` 并将请求转发到该实例的环回监听地址。同机多实例需分别设置不同地址；所有实例必须共享同一 PostgreSQL、同一 `PINGWAF_SECRET_KEY` 与同一平台签名材料（存于 `auth_center_settings`）。可通过 `GET /api/v1/auth-center/settings` 的 `listener_running` 与结构化日志检查监听状态；管理目前通过 `/api/v1/auth-center/*` API 进行（见 [docs/api.md](api.md)）。
 - **真实客户端 IP 头**：认证中心 facade 与旧统一门户的限流仅在连接对端为环回反向代理时信任 `X-Real-IP` 或 `X-Forwarded-For` 最右一跳。反向代理**必须覆盖**这些头为实际连接地址，否则客户端可伪造头影响限流。全局可信代理/真实 IP 中间件属于独立基础设施专项。
 

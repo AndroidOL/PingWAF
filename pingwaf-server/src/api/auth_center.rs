@@ -444,17 +444,24 @@ fn parse_uuid(value: &str, label: &str) -> Result<Uuid, ApiError> {
         .map_err(|_| ApiError::BadRequest(format!("{label} is not a uuid")))
 }
 
-fn is_db_unique_violation(err: &sea_orm::DbErr) -> bool {
-    if matches!(err, sea_orm::DbErr::RecordNotInserted) {
-        return true;
+fn pg_sqlstate(err: &sea_orm::DbErr) -> Option<String> {
+    match err {
+        sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(
+            sea_orm::sqlx::Error::Database(db_err),
+        ))
+        | sea_orm::DbErr::Query(sea_orm::RuntimeErr::SqlxError(
+            sea_orm::sqlx::Error::Database(db_err),
+        )) => db_err.code().map(|code| code.into_owned()),
+        _ => None,
     }
-    let message = err.to_string();
-    message.contains("duplicate key") || message.contains("unique constraint")
+}
+
+fn is_db_unique_violation(err: &sea_orm::DbErr) -> bool {
+    pg_sqlstate(err).as_deref() == Some("23505")
 }
 
 fn is_db_foreign_key_violation(err: &sea_orm::DbErr) -> bool {
-    let message = err.to_string();
-    message.contains("foreign key") || message.contains("still referenced")
+    pg_sqlstate(err).as_deref() == Some("23503")
 }
 
 fn map_provider_create_error(err: sea_orm::DbErr, name: &str) -> ApiError {
@@ -2102,41 +2109,74 @@ mod tests {
         .await
         .unwrap();
     }
+    #[derive(Debug)]
+    struct FakeDatabaseError {
+        code: &'static str,
+    }
+
+    impl std::fmt::Display for FakeDatabaseError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("fake database error")
+        }
+    }
+
+    impl std::error::Error for FakeDatabaseError {}
+
+    impl sea_orm::sqlx::error::DatabaseError for FakeDatabaseError {
+        fn message(&self) -> &str {
+            "fake database error"
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed(self.code))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(
+            &mut self,
+        ) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(
+            self: Box<Self>,
+        ) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sea_orm::sqlx::error::ErrorKind {
+            sea_orm::sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn database_error_with_sqlstate(code: &'static str) -> sea_orm::DbErr {
+        sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(
+            sea_orm::sqlx::Error::Database(Box::new(FakeDatabaseError {
+                code,
+            })),
+        ))
+    }
+
     #[test]
-    fn db_conflict_mapping_avoids_internal_errors_for_races() {
-        let duplicate = || {
-            sea_orm::DbErr::Custom(
-                "duplicate key value violates unique constraint \
-                 \"auth_providers_name_key\""
-                    .to_string(),
-            )
-        };
+    fn db_conflict_mapping_uses_sqlstate_without_text_or_record_not_inserted() {
+        let unique = || database_error_with_sqlstate("23505");
         assert!(matches!(
-            map_provider_create_error(duplicate(), "keycloak"),
+            map_provider_create_error(unique(), "keycloak"),
             ApiError::BadRequest(message) if message.contains("keycloak")
         ));
         assert!(matches!(
-            map_provider_create_error(
-                sea_orm::DbErr::RecordNotInserted,
-                "keycloak"
-            ),
-            ApiError::BadRequest(_)
-        ));
-        assert!(matches!(
-            map_binding_create_error(duplicate(), "site"),
+            map_binding_create_error(unique(), "site"),
             ApiError::Conflict(_)
         ));
         assert!(matches!(
-            map_binding_create_error(duplicate(), "console"),
+            map_binding_create_error(unique(), "console"),
             ApiError::BadRequest(_)
         ));
-        let foreign_key = || {
-            sea_orm::DbErr::Custom(
-                "insert or update violates foreign key constraint \
-                 \"auth_provider_bindings_consumer_id_fkey\""
-                    .to_string(),
-            )
-        };
+
+        let foreign_key = || database_error_with_sqlstate("23503");
         assert!(matches!(
             map_binding_create_error(foreign_key(), "site"),
             ApiError::NotFound(_)
@@ -2146,12 +2186,37 @@ mod tests {
             ApiError::Conflict(_)
         ));
         assert!(matches!(
-            map_provider_delete_error(sea_orm::DbErr::Custom(
-                "update or delete violates foreign key constraint \
-                 \"auth_provider_bindings_provider_id_fkey\""
-                    .to_string(),
-            )),
+            map_provider_delete_error(foreign_key()),
             ApiError::Conflict(_)
+        ));
+
+        // Generic and text-only errors must not be reclassified as unique/FK
+        // constraint violations; RecordNotInserted is likewise not a reliable
+        // unique-conflict signal.
+        let duplicate_text = sea_orm::DbErr::Custom(
+            "duplicate key value violates unique constraint \
+             \"auth_providers_name_key\""
+                .to_string(),
+        );
+        let foreign_key_text = sea_orm::DbErr::Custom(
+            "update or delete violates foreign key constraint \
+             \"auth_provider_bindings_provider_id_fkey\""
+                .to_string(),
+        );
+        for err in [
+            sea_orm::DbErr::RecordNotInserted,
+            duplicate_text,
+            foreign_key_text,
+            database_error_with_sqlstate("40001"),
+        ] {
+            assert!(matches!(
+                map_provider_create_error(err, "keycloak"),
+                ApiError::Internal(_)
+            ));
+        }
+        assert!(matches!(
+            map_provider_delete_error(sea_orm::DbErr::RecordNotInserted),
+            ApiError::Internal(_)
         ));
         assert!(matches!(
             map_provider_delete_error(sea_orm::DbErr::Custom(

@@ -201,7 +201,7 @@ The systemd path solves the same problem a different way — the unit grants
 | `POSTGRES_BIND` | `127.0.0.1` | Host address the PostgreSQL port publishes on (`0.0.0.0` exposes it to the network) |
 | `POSTGRES_PORT` | `5432` | Host port for PostgreSQL |
 | `JWT_SECRET` | placeholder | JWT signing secret — leaving the placeholder is safe: a random secret is generated on first boot and persisted. When setting it, use 32 random bytes (`openssl rand -hex 32`); the server enforces a 16-character floor but a 32-byte random value is the recommended value |
-| `PINGWAF_SECRET_KEY` | unset (required for sealing) | Instance key that seals notification-channel secrets, the AI provider key and backup-target credentials at rest. **Set it to 32 random bytes** (`openssl rand -hex 32`); without it those fields are stored in clear text (only a warning is logged), while auth-center secret/settings writes fail closed. The official installers generate it (`deploy/compose/install.sh` into `.env`; the host installer into `/etc/pingwaf/pingwaf.env`, mode `0600`). Back it up separately and read the rotation note in [`SECURITY.md`](../SECURITY.md#credentials-and-secrets) — there is no online rotation |
+| `PINGWAF_SECRET_KEY` | unset (required for sealing) | Instance key that seals notification-channel secrets, the AI provider key and backup-target credentials at rest. **Set it to 32 random bytes** (`openssl rand -hex 32`); without it those fields are stored in clear text (only a warning is logged). For the auth center, creating or modifying a binding secret or platform signing material requires this key and fails closed when missing; legacy plaintext rows remain readable and are preserved (not automatically re-encrypted), so updating unrelated settings fields may still succeed while legacy plaintext material exists. The official installers generate it (`deploy/compose/install.sh` into `.env`; the host installer into `/etc/pingwaf/pingwaf.env`, mode `0600`). Back it up separately and read the rotation note in [`SECURITY.md`](../SECURITY.md#credentials-and-secrets) — there is no online rotation |
 | `PINGWAF_AUTH_CENTER_ADDR` | `127.0.0.1:9082` | Loopback listener for the unified authentication platform's OIDC Provider facade and credential login page. Must be a loopback address; give each control-plane instance on the same host a distinct port. Keep the listener private and expose it only through a reverse proxy that forwards the platform `public_url` to it. |
 | `ADMIN_EMAIL` | `admin@pingwaf.local` | Initial admin email |
 | `ADMIN_PASSWORD` | **none — required on a fresh database** | Initial admin password. An empty value makes the first boot fail instead of seeding a known account; `deploy/compose/install.sh` generates a random one and prints it once. The dashboard forces a change at first login |
@@ -434,7 +434,7 @@ and therefore no file key:
 | `PINGWAF_DB_MAX_CONNECTIONS` | `20` | Connection pool maximum |
 | `PINGWAF_METRIC_RETENTION_DAYS` | `7` | Days of edge-metric samples kept in `agent_metrics` |
 | `PINGWAF_CORS_ORIGINS` | `[]` (same-origin only) | Allowed CORS origins, comma-separated. With no value the API sends **no** CORS headers, so only same-origin callers work |
-| `PINGWAF_SECRET_KEY` | unset | Instance key for sealed secrets (notification channels, AI provider key, backup-target credentials). Set 32 random bytes; unset = clear text for channel/AI/backup fields, while auth-center secret/settings writes fail closed. No online rotation — see [`SECURITY.md`](../SECURITY.md#credentials-and-secrets) |
+| `PINGWAF_SECRET_KEY` | unset | Instance key for sealed secrets (notification channels, AI provider key, backup-target credentials). Set 32 random bytes; unset = clear text for channel/AI/backup fields. Auth-center binding secrets and signing material require the key when created or modified (fail closed); legacy plaintext remains readable/preserved without automatic migration, and unrelated settings updates may still succeed while it exists. No online rotation — see [`SECURITY.md`](../SECURITY.md#credentials-and-secrets) |
 | `PINGWAF_AUTH_CENTER_ADDR` | `127.0.0.1:9082` | Loopback-only auth-center listener; same-host replicas need distinct addresses. Reverse proxies must overwrite `X-Real-IP`/`X-Forwarded-For` and forward the platform `public_url` here; see [Unified Authentication Platform](#unified-authentication-platform-auth-center) |
 | `PINGWAF_PASSKEY_ENABLED` | `true` | Offer passkey (WebAuthn) registration and login. Passkeys need a secure context: HTTPS under a hostname, or `localhost` |
 | `PINGWAF_PASSKEY_RP_NAME` | `PingWAF` | Relying party name shown by the authenticator |
@@ -1225,12 +1225,17 @@ A hardening pass before exposing the control plane beyond localhost:
   backups; short-lived flow/code rows contain plaintext PKCE state, nonces and
   filtered identity claims for their TTL, so treat database backups as secrets.
   Binding secrets, the platform master secret and the ES256 signing key are
-  sealed with `PINGWAF_SECRET_KEY` (AES-256-GCM with per-field AAD). Missing
-  `PINGWAF_SECRET_KEY` makes auth-center secret/settings writes fail closed
-  instead of falling back to plaintext; legacy plaintext rows remain readable.
-  Back up `PINGWAF_SECRET_KEY` separately and keep it stable: there is no online
-  rotation, and changing or losing it makes existing sealed auth-center values
-  fail to decrypt until the original key is restored.
+  sealed with `PINGWAF_SECRET_KEY` (AES-256-GCM with per-field AAD). Creating or
+  modifying an auth-center binding secret or platform signing material requires
+  `PINGWAF_SECRET_KEY` and fails closed when the key is missing; new or changed
+  values are not silently stored in plaintext. Legacy plaintext rows remain
+  readable and are preserved for compatibility, but they are **not**
+  automatically encrypted/migrated; while legacy plaintext material exists,
+  updating unrelated settings fields (for example `enabled` or `public_url`)
+  may still succeed without the key. Back up `PINGWAF_SECRET_KEY` separately and
+  keep it stable: there is no online rotation, and changing or losing it makes
+  existing sealed auth-center values fail to decrypt until the original key is
+  restored.
 - **Listener and reverse proxy.** Each control plane binds
   `PINGWAF_AUTH_CENTER_ADDR` on loopback (default `127.0.0.1:9082`); the
   platform is disabled by returning `404` until enabled in

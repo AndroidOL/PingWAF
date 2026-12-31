@@ -296,9 +296,7 @@ async fn update(
     let issuer = match payload.issuer.as_deref() {
         Some(submitted) => {
             let normalized = validate_issuer_syntax(submitted)?;
-            let changed = normalized.trim_end_matches('/')
-                != row.issuer.trim_end_matches('/');
-            if changed {
+            if normalized != row.issuer {
                 validate_issuer_network_policy(
                     &normalized,
                     allow_private_network,
@@ -306,7 +304,7 @@ async fn update(
             }
             normalized
         },
-        None => row.issuer.trim_end_matches('/').to_string(),
+        None => row.issuer.clone(),
     };
     let mut client_id = row.client_id.clone();
     if let Some(submitted) = payload.client_id {
@@ -351,8 +349,7 @@ async fn update(
     if crate::api::unified_auth::provider_is_referenced(&txn, id).await? {
         crate::api::unified_auth::validate_external_idp_issuer(&issuer)?;
     }
-    let issuer_changed =
-        issuer.trim_end_matches('/') != row.issuer.trim_end_matches('/');
+    let issuer_changed = issuer != row.issuer;
 
     let mut active: oidc_provider::ActiveModel = row.into();
     active.name = Set(name);
@@ -509,11 +506,11 @@ fn validate_name(name: &str) -> Result<String, ApiError> {
     Ok(name.to_string())
 }
 
-/// An absolute http(s) issuer, without a trailing slash.
+/// An absolute http(s) issuer, preserved verbatim.
 ///
-/// The slash is stripped rather than rejected: the discovery URL is built by
-/// appending `/.well-known/openid-configuration`, and the plugin strips it
-/// too, so accepting both spellings here keeps one form in the database.
+/// OIDC discovery compares the configured issuer with the provider metadata
+/// value byte-for-byte, so a trailing slash is significant and must not be
+/// silently normalised away.
 fn validate_issuer_syntax(issuer: &str) -> Result<String, ApiError> {
     let issuer = issuer.trim();
     if issuer.is_empty() || issuer.len() > MAX_ISSUER_LEN {
@@ -536,7 +533,7 @@ fn validate_issuer_syntax(issuer: &str) -> Result<String, ApiError> {
             "issuer must include a host".to_string(),
         ));
     }
-    Ok(issuer.trim_end_matches('/').to_string())
+    Ok(issuer.to_string())
 }
 
 fn validate_issuer_network_policy(
@@ -625,9 +622,9 @@ mod tests {
     }
 
     #[test]
-    fn issuers_must_be_absolute_http_urls_without_a_trailing_slash() {
+    fn issuers_must_be_absolute_http_urls_preserving_trailing_slash() {
         assert_eq!(
-            "https://idp.test/realms/main",
+            "https://idp.test/realms/main/",
             validate_issuer("https://idp.test/realms/main/", false).unwrap()
         );
         assert_eq!(

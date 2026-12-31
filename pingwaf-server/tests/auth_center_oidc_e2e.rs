@@ -62,6 +62,9 @@ async fn stub_discovery(AxumState(state): AxumState<StubState>) -> Json<Value> {
         "authorization_endpoint": format!("{}/authorize", state.issuer),
         "token_endpoint": format!("{}/token", state.issuer),
         "jwks_uri": format!("{}/jwks", state.issuer),
+        "response_types_supported": ["code"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["RS256"],
     }))
 }
 

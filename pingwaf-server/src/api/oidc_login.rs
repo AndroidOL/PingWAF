@@ -72,11 +72,6 @@ fn hash_token(value: &str) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn pkce_challenge(verifier: &str) -> String {
-    let digest = Sha256::digest(verifier.as_bytes());
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
-}
-
 fn safe_next(raw: Option<&str>) -> String {
     let Some(value) = raw else {
         return "/dashboard".into();
@@ -185,13 +180,26 @@ async fn start_login(
     let next = safe_next(query.next.as_deref());
     let state_value = random_token();
     let nonce = random_token();
-    let verifier = random_token();
+    let scopes: Vec<String> =
+        serde_json::from_value(provider.scopes.clone())
+            .map_err(|err| ApiError::Internal(err.to_string()))?;
+    let client_config = oidc::OidcClientConfig::from(&provider);
+    let authorization = oidc::authorization_url(
+        &client_config,
+        &discovery,
+        &scopes,
+        &redirect_uri,
+        &state_value,
+        &nonce,
+    )
+    .await
+    .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     let now = Utc::now();
     console_oidc_state::ActiveModel {
         state_hash: Set(hash_token(&state_value)),
         provider_id: Set(provider.id),
         nonce: Set(nonce.clone()),
-        pkce_verifier: Set(verifier.clone()),
+        pkce_verifier: Set(authorization.pkce_verifier),
         redirect_after: Set(next),
         link_user_id: Set(None),
         created_at: Set(now),
@@ -200,24 +208,7 @@ async fn start_login(
     .insert(&state.db)
     .await?;
 
-    let scopes: Vec<String> =
-        serde_json::from_value(provider.scopes.clone())
-            .map_err(|err| ApiError::Internal(err.to_string()))?;
-    let mut url = url::Url::parse(&discovery.authorization_endpoint)
-        .map_err(|err| ApiError::Internal(err.to_string()))?;
-    {
-        let mut pairs = url.query_pairs_mut();
-        pairs
-            .append_pair("response_type", "code")
-            .append_pair("client_id", &provider.client_id)
-            .append_pair("redirect_uri", &redirect_uri)
-            .append_pair("scope", &scopes.join(" "))
-            .append_pair("state", &state_value)
-            .append_pair("nonce", &nonce)
-            .append_pair("code_challenge", &pkce_challenge(&verifier))
-            .append_pair("code_challenge_method", "S256");
-    }
-    let mut response = Redirect::to(url.as_str()).into_response();
+    let mut response = Redirect::to(authorization.url.as_str()).into_response();
     let cookie = state_cookie(&state, &state_value, STATE_TTL_SECONDS);
     response.headers_mut().append(
         header::SET_COOKIE,
@@ -420,11 +411,10 @@ async fn resolve_identity(
     provider: &console_oidc_provider::Model,
     claims: &Value,
 ) -> Result<user::Model, ApiError> {
-    let subject = oidc::claim_str(claims, "sub")
-        .ok_or_else(|| ApiError::BadRequest("ID token has no sub".into()))?;
+    let subject = oidc::claim_str(claims, "sub").unwrap_or_default();
     let issuer = oidc::claim_str(claims, "iss")
         .ok_or_else(|| ApiError::BadRequest("ID token has no iss".into()))?;
-    if issuer.trim_end_matches('/') != provider.issuer.trim_end_matches('/') {
+    if issuer != provider.issuer {
         return Err(ApiError::BadRequest("ID token issuer mismatch".into()));
     }
 
@@ -646,8 +636,7 @@ async fn link_identity(
     claims: &Value,
     user_id: Uuid,
 ) -> Result<Response, ApiError> {
-    let subject = oidc::claim_str(claims, "sub")
-        .ok_or_else(|| ApiError::BadRequest("ID token has no sub".into()))?;
+    let subject = oidc::claim_str(claims, "sub").unwrap_or_default();
     let issuer = oidc::claim_str(claims, "iss")
         .ok_or_else(|| ApiError::BadRequest("ID token has no iss".into()))?;
     let account = user::Entity::find_by_id(user_id)
@@ -717,13 +706,26 @@ pub async fn start_link(
     let redirect_uri = callback_url(state, provider.id)?;
     let state_value = random_token();
     let nonce = random_token();
-    let verifier = random_token();
+    let scopes: Vec<String> =
+        serde_json::from_value(provider.scopes.clone())
+            .map_err(|err| ApiError::Internal(err.to_string()))?;
+    let client_config = oidc::OidcClientConfig::from(provider);
+    let authorization = oidc::authorization_url(
+        &client_config,
+        &discovery,
+        &scopes,
+        &redirect_uri,
+        &state_value,
+        &nonce,
+    )
+    .await
+    .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     let now = Utc::now();
     console_oidc_state::ActiveModel {
         state_hash: Set(hash_token(&state_value)),
         provider_id: Set(provider.id),
         nonce: Set(nonce.clone()),
-        pkce_verifier: Set(verifier.clone()),
+        pkce_verifier: Set(authorization.pkce_verifier),
         redirect_after: Set("/admin-auth?tab=users".into()),
         link_user_id: Set(Some(user_id)),
         created_at: Set(now),
@@ -731,28 +733,7 @@ pub async fn start_link(
     }
     .insert(&state.db)
     .await?;
-    let scopes: Vec<String> =
-        serde_json::from_value(provider.scopes.clone())
-            .map_err(|err| ApiError::Internal(err.to_string()))?;
-    let mut url = url::Url::parse(&discovery.authorization_endpoint)
-        .map_err(|err| ApiError::Internal(err.to_string()))?;
-    {
-        let mut pairs = url.query_pairs_mut();
-        pairs
-            .append_pair("response_type", "code")
-            .append_pair("client_id", &provider.client_id)
-            .append_pair("redirect_uri", &redirect_uri)
-            .append_pair("scope", &scopes.join(" "))
-            .append_pair("state", &state_value)
-            .append_pair("nonce", &nonce)
-            .append_pair("code_challenge", &pkce_challenge(&verifier))
-            .append_pair("code_challenge_method", "S256");
-    }
-    // The link flow uses the same callback but needs the state cookie set by
-    // the browser. The admin UI opens this URL in the current tab; the cookie
-    // is set by a tiny redirect endpoint, so return the URL plus a Set-Cookie
-    // wrapper through the caller.
-    Ok(url.to_string())
+    Ok(authorization.url)
 }
 
 #[derive(Debug, Serialize)]
@@ -843,13 +824,5 @@ mod tests {
         assert_eq!(hash.len(), 64);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(hash, hash_token("other"));
-    }
-
-    #[test]
-    fn pkce_challenge_is_base64url_without_padding() {
-        let challenge = pkce_challenge("verifier");
-        assert!(!challenge.contains('='));
-        assert!(!challenge.contains('+'));
-        assert!(!challenge.contains('/'));
     }
 }

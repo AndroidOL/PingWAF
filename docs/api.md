@@ -5925,10 +5925,21 @@ expired entries pruned), encrypt the PKCE verifier at rest with
 are deleted after consumption/expiry), and keep the post-login path
 server-side: the callback redirect does not trust a `next` parameter, and the
 `exchange` response returns the verified `redirect_after` alongside the normal
-token pair for Auth Center codes. Linking an Auth Center identity requires
-callback-time revalidation of the initiating administrator (still exists,
-enabled, admin, unchanged token_version), the target user and the binding;
-links/unlinks emit structured audit events without secrets.
+token pair for Auth Center codes. Each Auth Center Console code records the
+linked identity and the user's `token_version` at callback time. The exchange
+takes the shared Console OIDC policy advisory lock and revalidates, before
+issuing tokens, that the feature is still enabled, the Console OIDC policy and
+Auth Center platform/settings/provider/binding are still enabled and locally
+valid (including config and secret decryption), the identity mapping still
+exists for the same user/binding/issuer, the user is still enabled with a valid
+role, and `token_version` is unchanged. Failed validation still consumes the
+one-time code; switching the feature flag off consumes any already-issued Auth
+Center code while legacy Console OIDC codes keep working. Console role-mapping
+writes and OIDC role recomputation use the same shared lock so a login cannot
+apply a pre-update role after sessions were revoked. Linking an Auth Center
+identity requires callback-time revalidation of the initiating administrator
+(still exists, enabled, admin, unchanged token_version), the target user and the
+binding; links/unlinks emit structured audit events without secrets.
 
 ### GET /console-auth/policy
 
@@ -5991,7 +6002,21 @@ Unlink an identity and revoke the user's existing sessions.
 ### POST /console-auth/users/{}/link/{}
 
 Start an explicit OIDC link flow for a local user. Returns `{ "url": "..." }` and
-sets the short-lived state cookie.
+sets the short-lived state cookie. The id resolves a legacy Console provider or,
+when the Auth Center Console feature is enabled, an Auth Center Console binding.
+
+### GET /console-auth/users/{}/auth-center-identities
+
+List the Auth Center identities linked to a console user (admin only). Each item
+includes the identity id, binding id, issuer, subject, link time and last login
+time; no secrets or tokens are returned.
+
+### DELETE /console-auth/users/{}/auth-center-identities/{}
+
+Unlink an Auth Center identity from a console user (admin only). The identity
+must belong to that user (otherwise `404`); the operation revokes the user's
+sessions by bumping `token_version`, enforces the OIDC-only invariant and
+records a `console_auth_center_identity_unlinked` audit event.
 
 ### GET /auth/oidc/{id}/start
 
@@ -7730,7 +7755,11 @@ database foreign key.
 ### DELETE /auth-center/bindings/{binding_id}
 
 Delete a binding, its secret rows, unfinished login flows and issued
-authorization codes. Success returns `{ "deleted": true }`.
+authorization codes. A `console` binding that still has linked Auth Center
+Console identities is refused with `409 conflict`; unlink those identities via
+`DELETE /console-auth/users/{user_id}/auth-center-identities/{identity_id}`
+first, so deleting a binding cannot leave orphaned identity mappings. Success
+returns `{ "deleted": true }`.
 
 ### POST /auth-center/bindings/{binding_id}/test
 

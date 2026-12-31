@@ -761,24 +761,24 @@ async fn provider_row(
         .ok_or_else(|| ApiError::NotFound("provider not found".into()))
 }
 
-async fn enabled_mapping_count(
-    state: &AppState,
+async fn enabled_mapping_count<C: ConnectionTrait>(
+    conn: &C,
     provider_id: uuid::Uuid,
 ) -> Result<u64, ApiError> {
     Ok(console_role_mapping::Entity::find()
         .filter(console_role_mapping::Column::ProviderId.eq(provider_id))
         .filter(console_role_mapping::Column::Enabled.eq(true))
-        .count(&state.db)
+        .count(conn)
         .await?)
 }
 
-async fn revoke_provider_sessions(
-    state: &AppState,
+async fn revoke_provider_sessions<C: ConnectionTrait>(
+    conn: &C,
     provider_id: uuid::Uuid,
 ) -> Result<(), ApiError> {
     let user_ids: Vec<uuid::Uuid> = console_user_identity::Entity::find()
         .filter(console_user_identity::Column::ProviderId.eq(provider_id))
-        .all(&state.db)
+        .all(conn)
         .await?
         .into_iter()
         .map(|row| row.user_id)
@@ -792,9 +792,22 @@ async fn revoke_provider_sessions(
             Expr::col(user::Column::TokenVersion).add(1),
         )
         .filter(user::Column::Id.is_in(user_ids))
-        .exec(&state.db)
+        .exec(conn)
         .await?;
     Ok(())
+}
+
+async fn provider_row_for_update<C: ConnectionTrait>(
+    conn: &C,
+    provider_id: &str,
+) -> Result<console_oidc_provider::Model, ApiError> {
+    let id = uuid::Uuid::parse_str(provider_id)
+        .map_err(|_| ApiError::BadRequest("invalid provider id".into()))?;
+    console_oidc_provider::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(conn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("provider not found".into()))
 }
 
 async fn list_providers(
@@ -928,8 +941,7 @@ async fn update_provider(
             .map_err(|err| ApiError::Internal(err.to_string()))?,
     };
     let auto_provision = payload.auto_provision.unwrap_or(row_auto_provision);
-    if auto_provision && enabled_mapping_count(&state, provider_id).await? == 0
-    {
+    if auto_provision && enabled_mapping_count(&txn, provider_id).await? == 0 {
         return Err(ApiError::Conflict(
             "auto-provisioning requires at least one enabled role mapping"
                 .into(),
@@ -1044,8 +1056,10 @@ async fn create_role_mapping(
     axum::extract::Path(provider_id): axum::extract::Path<String>,
     Json(payload): Json<RoleMappingRequest>,
 ) -> Result<(StatusCode, Json<RoleMappingView>), ApiError> {
-    let provider = provider_row(&state, &provider_id).await?;
     validate_mapping(&payload)?;
+    let txn = state.db.begin().await?;
+    lock_console_oidc_policy_guard(&txn).await?;
+    let provider = provider_row_for_update(&txn, &provider_id).await?;
     let now = Utc::now();
     let row = console_role_mapping::ActiveModel {
         id: Set(uuid::Uuid::new_v4()),
@@ -1059,9 +1073,11 @@ async fn create_role_mapping(
         created_at: Set(now),
         updated_at: Set(now),
     }
-    .insert(&state.db)
+    .insert(&txn)
     .await?;
-    revoke_provider_sessions(&state, provider.id).await?;
+    revoke_provider_sessions(&txn, provider.id).await?;
+    enforce_oidc_only_invariant(&state, &txn).await?;
+    txn.commit().await?;
     Ok((StatusCode::CREATED, Json(mapping_view(row))))
 }
 
@@ -1074,12 +1090,15 @@ async fn update_role_mapping(
     )>,
     Json(payload): Json<RoleMappingRequest>,
 ) -> Result<Json<RoleMappingView>, ApiError> {
-    let provider = provider_row(&state, &provider_id).await?;
     validate_mapping(&payload)?;
     let mapping_id = uuid::Uuid::parse_str(&mapping_id)
         .map_err(|_| ApiError::BadRequest("invalid mapping id".into()))?;
+    let txn = state.db.begin().await?;
+    lock_console_oidc_policy_guard(&txn).await?;
+    let provider = provider_row_for_update(&txn, &provider_id).await?;
     let row = console_role_mapping::Entity::find_by_id(mapping_id)
-        .one(&state.db)
+        .lock_exclusive()
+        .one(&txn)
         .await?
         .filter(|row: &console_role_mapping::Model| {
             row.provider_id == provider.id
@@ -1088,12 +1107,13 @@ async fn update_role_mapping(
     if provider.auto_provision
         && row.enabled
         && !payload.enabled
-        && enabled_mapping_count(&state, provider.id).await? <= 1
+        && enabled_mapping_count(&txn, provider.id).await? <= 1
     {
         return Err(ApiError::Conflict(
             "auto-provisioning needs at least one enabled role mapping".into(),
         ));
     }
+    let provider_id = provider.id;
     let mut active: console_role_mapping::ActiveModel = row.into();
     active.claim = Set(payload.claim.trim().to_string());
     active.operator = Set(payload.operator);
@@ -1102,8 +1122,10 @@ async fn update_role_mapping(
     active.priority = Set(payload.priority);
     active.enabled = Set(payload.enabled);
     active.updated_at = Set(Utc::now());
-    let updated = active.update(&state.db).await?;
-    revoke_provider_sessions(&state, provider.id).await?;
+    let updated = active.update(&txn).await?;
+    revoke_provider_sessions(&txn, provider_id).await?;
+    enforce_oidc_only_invariant(&state, &txn).await?;
+    txn.commit().await?;
     Ok(Json(mapping_view(updated)))
 }
 
@@ -1115,11 +1137,14 @@ async fn delete_role_mapping(
         String,
     )>,
 ) -> Result<StatusCode, ApiError> {
-    let provider = provider_row(&state, &provider_id).await?;
     let mapping_id = uuid::Uuid::parse_str(&mapping_id)
         .map_err(|_| ApiError::BadRequest("invalid mapping id".into()))?;
+    let txn = state.db.begin().await?;
+    lock_console_oidc_policy_guard(&txn).await?;
+    let provider = provider_row_for_update(&txn, &provider_id).await?;
     let row = console_role_mapping::Entity::find_by_id(mapping_id)
-        .one(&state.db)
+        .lock_exclusive()
+        .one(&txn)
         .await?
         .filter(|row: &console_role_mapping::Model| {
             row.provider_id == provider.id
@@ -1127,16 +1152,19 @@ async fn delete_role_mapping(
         .ok_or_else(|| ApiError::NotFound("mapping not found".into()))?;
     if provider.auto_provision
         && row.enabled
-        && enabled_mapping_count(&state, provider.id).await? <= 1
+        && enabled_mapping_count(&txn, provider.id).await? <= 1
     {
         return Err(ApiError::Conflict(
             "auto-provisioning needs at least one enabled role mapping".into(),
         ));
     }
+    let provider_id = provider.id;
     console_role_mapping::Entity::delete_by_id(row.id)
-        .exec(&state.db)
+        .exec(&txn)
         .await?;
-    revoke_provider_sessions(&state, provider.id).await?;
+    revoke_provider_sessions(&txn, provider_id).await?;
+    enforce_oidc_only_invariant(&state, &txn).await?;
+    txn.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1338,7 +1366,7 @@ async fn list_auth_center_identities(
     ))
 }
 
-async fn delete_auth_center_identity(
+pub(crate) async fn delete_auth_center_identity(
     State(state): State<AppState>,
     admin: AdminUser,
     axum::extract::Path((user_id, identity_id)): axum::extract::Path<(
@@ -1477,8 +1505,9 @@ mod pg_tests {
     use crate::migration::Migrator;
     use crate::models::{
         auth_center_setting, auth_provider, auth_provider_binding,
-        console_auth_center_code, console_auth_center_state,
-        console_oidc_provider, console_user_identity,
+        console_auth_center_code, console_auth_center_identity,
+        console_auth_center_state, console_oidc_provider, console_role_mapping,
+        console_user_identity,
     };
     use sea_orm::{
         ActiveModelTrait, ConnectionTrait, Database, EntityTrait,
@@ -1773,6 +1802,8 @@ mod pg_tests {
             code_hash: Set("expired-code".into()),
             user_id: Set(admin_id),
             binding_id: Set(binding_id),
+            identity_id: Set(identity_id),
+            token_version: Set(0),
             redirect_after: Set("/dashboard".into()),
             created_at: Set(now - chrono::Duration::minutes(5)),
             expires_at: Set(now - chrono::Duration::minutes(1)),
@@ -1785,6 +1816,8 @@ mod pg_tests {
             code_hash: Set("used-code".into()),
             user_id: Set(admin_id),
             binding_id: Set(binding_id),
+            identity_id: Set(identity_id),
+            token_version: Set(0),
             redirect_after: Set("/dashboard".into()),
             created_at: Set(now),
             expires_at: Set(now + chrono::Duration::minutes(1)),
@@ -1797,6 +1830,8 @@ mod pg_tests {
             code_hash: Set("live-code".into()),
             user_id: Set(admin_id),
             binding_id: Set(binding_id),
+            identity_id: Set(identity_id),
+            token_version: Set(0),
             redirect_after: Set("/dashboard".into()),
             created_at: Set(now),
             expires_at: Set(now + chrono::Duration::minutes(1)),
@@ -1965,5 +2000,423 @@ mod pg_tests {
             final_binding.enabled,
             "rejected binding disable must roll back"
         );
+    }
+
+    async fn reset_console_pg_rows(db: &sea_orm::DatabaseConnection) {
+        db.execute_unprepared(
+            "UPDATE console_auth_settings SET password_enabled = true, \
+             passkey_enabled = true, oidc_enabled = false WHERE id = 1",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared("DELETE FROM console_auth_center_identities")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_auth_center_states")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_auth_center_codes")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_role_mappings")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_user_identities")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_oidc_states")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_oidc_codes")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_oidc_providers")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM auth_provider_bindings")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM auth_providers")
+            .await
+            .unwrap();
+    }
+
+    async fn enable_console_auth_center(db: &sea_orm::DatabaseConnection) {
+        let now = Utc::now();
+        let settings = auth_center_setting::Entity::find_by_id(1)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active: auth_center_setting::ActiveModel = settings.into();
+        active.enabled = Set(true);
+        active.public_url = Set("https://console.test".into());
+        active.master_secret = Set("legacy-master".into());
+        active.private_key_der_b64 = Set("legacy-key".into());
+        active.jwk_x = Set("x".into());
+        active.jwk_y = Set("y".into());
+        active.kid = Set("kid".into());
+        active.updated_at = Set(now);
+        active.update(db).await.unwrap();
+    }
+
+    async fn seed_console_provider_and_binding(
+        db: &sea_orm::DatabaseConnection,
+    ) -> (auth_provider::Model, auth_provider_binding::Model) {
+        let now = Utc::now();
+        let provider_id = uuid::Uuid::new_v4();
+        let provider = auth_provider::ActiveModel {
+            id: Set(provider_id),
+            name: Set(format!("provider-{provider_id}")),
+            kind: Set("oidc".into()),
+            enabled: Set(true),
+            config: Set(serde_json::json!({
+                "issuer": "https://idp.example.com"
+            })),
+            config_version: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let binding_id = uuid::Uuid::new_v4();
+        let binding = auth_provider_binding::ActiveModel {
+            id: Set(binding_id),
+            provider_id: Set(provider_id),
+            consumer_kind: Set("console".into()),
+            consumer_id: Set(None),
+            enabled: Set(true),
+            config: Set(serde_json::json!({"client_id": "client"})),
+            config_version: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        (provider, binding)
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PINGWAF_TEST_DATABASE_URL pointing at a throwaway PostgreSQL"]
+    async fn binding_delete_requires_unlink_and_admin_count_validates_config() {
+        let url = std::env::var("PINGWAF_TEST_DATABASE_URL").expect(
+            "set PINGWAF_TEST_DATABASE_URL to a throwaway PostgreSQL database",
+        );
+        let db = Database::connect(&url).await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        reset_console_pg_rows(&db).await;
+        enable_console_auth_center(&db).await;
+
+        let now = Utc::now();
+        let admin_id = uuid::Uuid::new_v4();
+        user::ActiveModel {
+            id: Set(admin_id),
+            email: Set(format!("{admin_id}@example.com")),
+            password_hash: Set("hash".into()),
+            auth_source: Set(auth_source::LOCAL.into()),
+            break_glass: Set(false),
+            name: Set(None),
+            role: Set(role::ADMIN.into()),
+            disabled: Set(false),
+            must_change_password: Set(false),
+            token_version: Set(0),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let (provider, binding) = seed_console_provider_and_binding(&db).await;
+        let identity_id = uuid::Uuid::new_v4();
+        console_auth_center_identity::ActiveModel {
+            id: Set(identity_id),
+            user_id: Set(admin_id),
+            binding_id: Set(binding.id),
+            issuer: Set("https://console.test/auth-center".into()),
+            subject: Set("subject-admin".into()),
+            email_at_link: Set(None),
+            created_at: Set(now),
+            last_login_at: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let state = AppState::new(
+            db.clone(),
+            ServerConfig {
+                console_auth_center_enabled: true,
+                public_url: Some("https://console.test".into()),
+                ..Default::default()
+            },
+            AgentRegistry::new(),
+        );
+
+        // P2-02: valid config counts; invalid local provider config fails closed.
+        assert_eq!(oidc_admin_count(&state).await.unwrap(), 1);
+        let mut invalid_provider: auth_provider::ActiveModel =
+            provider.clone().into();
+        invalid_provider.config = Set(serde_json::json!({
+            "issuer": "http://idp.example.com"
+        }));
+        invalid_provider.updated_at = Set(Utc::now());
+        invalid_provider.update(&db).await.unwrap();
+        assert!(
+            oidc_admin_count(&state).await.is_err(),
+            "invalid provider config must fail closed"
+        );
+        let mut restored_provider: auth_provider::ActiveModel =
+            provider.clone().into();
+        restored_provider.config = Set(serde_json::json!({
+            "issuer": "https://idp.example.com"
+        }));
+        restored_provider.updated_at = Set(Utc::now());
+        restored_provider.update(&db).await.unwrap();
+        assert_eq!(oidc_admin_count(&state).await.unwrap(), 1);
+
+        // P2-01: deleting a binding with linked identities is refused; after
+        // explicit unlink the deletion succeeds.
+        let refused = crate::api::auth_center::delete_binding(
+            State(state.clone()),
+            admin_user(admin_id),
+            axum::extract::Path(binding.id.to_string()),
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "binding with identities must not be deleted"
+        );
+        assert!(auth_provider_binding::Entity::find_by_id(binding.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(
+            console_auth_center_identity::Entity::find_by_id(identity_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        console_auth_center_identity::Entity::delete_by_id(identity_id)
+            .exec(&db)
+            .await
+            .unwrap();
+        let _ = crate::api::auth_center::delete_binding(
+            State(state.clone()),
+            admin_user(admin_id),
+            axum::extract::Path(binding.id.to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(auth_provider_binding::Entity::find_by_id(binding.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PINGWAF_TEST_DATABASE_URL pointing at a throwaway PostgreSQL"]
+    async fn role_mapping_crud_waits_for_shared_lock_and_revokes_sessions() {
+        let url = std::env::var("PINGWAF_TEST_DATABASE_URL").expect(
+            "set PINGWAF_TEST_DATABASE_URL to a throwaway PostgreSQL database",
+        );
+        let db = Database::connect(&url).await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        reset_console_pg_rows(&db).await;
+
+        let now = Utc::now();
+        let admin_id = uuid::Uuid::new_v4();
+        user::ActiveModel {
+            id: Set(admin_id),
+            email: Set(format!("{admin_id}@example.com")),
+            password_hash: Set("hash".into()),
+            auth_source: Set(auth_source::LOCAL.into()),
+            break_glass: Set(false),
+            name: Set(None),
+            role: Set(role::ADMIN.into()),
+            disabled: Set(false),
+            must_change_password: Set(false),
+            token_version: Set(0),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let provider_id = uuid::Uuid::new_v4();
+        let provider = console_oidc_provider::ActiveModel {
+            id: Set(provider_id),
+            name: Set(format!("legacy-{provider_id}")),
+            enabled: Set(true),
+            issuer: Set("https://legacy.example.com".into()),
+            client_id: Set("legacy-client".into()),
+            client_secret: Set(String::new()),
+            scopes: Set(serde_json::json!(["openid"])),
+            auto_provision: Set(false),
+            allow_private_network: Set(false),
+            allow_insecure_http: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let oidc_user_id = uuid::Uuid::new_v4();
+        user::ActiveModel {
+            id: Set(oidc_user_id),
+            email: Set(format!("{oidc_user_id}@example.com")),
+            password_hash: Set("hash".into()),
+            auth_source: Set(auth_source::OIDC.into()),
+            break_glass: Set(false),
+            name: Set(None),
+            role: Set(role::VIEWER.into()),
+            disabled: Set(false),
+            must_change_password: Set(false),
+            token_version: Set(0),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        console_user_identity::ActiveModel {
+            id: Set(uuid::Uuid::new_v4()),
+            user_id: Set(oidc_user_id),
+            provider_id: Set(provider.id),
+            issuer: Set(provider.issuer.clone()),
+            subject: Set("subject-1".into()),
+            email_at_link: Set(None),
+            created_at: Set(now),
+            last_login_at: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let state = AppState::new(
+            db.clone(),
+            ServerConfig::default(),
+            AgentRegistry::new(),
+        );
+
+        // Create waits for the shared lock and bumps sessions in its txn.
+        let db_a = Database::connect(&url).await.unwrap();
+        let txn_a = db_a.begin().await.unwrap();
+        lock_console_oidc_policy_guard(&txn_a).await.unwrap();
+        let state_create = state.clone();
+        let provider_id_text = provider.id.to_string();
+        let create_task = tokio::spawn(async move {
+            create_role_mapping(
+                State(state_create),
+                admin_user(admin_id),
+                axum::extract::Path(provider_id_text),
+                Json(RoleMappingRequest {
+                    claim: "role".into(),
+                    operator: "eq".into(),
+                    value: "admins".into(),
+                    role: role::ADMIN.into(),
+                    priority: 1,
+                    enabled: true,
+                }),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            !create_task.is_finished(),
+            "create role mapping must wait for the shared lock"
+        );
+        txn_a.commit().await.unwrap();
+        let (_, Json(created)) = create_task.await.unwrap().unwrap();
+        let mapping_id = created.id;
+        assert_eq!(
+            user::Entity::find_by_id(oidc_user_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .token_version,
+            1
+        );
+
+        // Update waits for the shared lock and bumps sessions atomically.
+        let db_a = Database::connect(&url).await.unwrap();
+        let txn_a = db_a.begin().await.unwrap();
+        lock_console_oidc_policy_guard(&txn_a).await.unwrap();
+        let state_update = state.clone();
+        let provider_id_text = provider.id.to_string();
+        let mapping_id_text = mapping_id.to_string();
+        let update_task = tokio::spawn(async move {
+            update_role_mapping(
+                State(state_update),
+                admin_user(admin_id),
+                axum::extract::Path((provider_id_text, mapping_id_text)),
+                Json(RoleMappingRequest {
+                    claim: "role".into(),
+                    operator: "eq".into(),
+                    value: "admins".into(),
+                    role: role::VIEWER.into(),
+                    priority: 1,
+                    enabled: true,
+                }),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            !update_task.is_finished(),
+            "update role mapping must wait for the shared lock"
+        );
+        txn_a.commit().await.unwrap();
+        let Json(updated) = update_task.await.unwrap().unwrap();
+        assert_eq!(updated.role, role::VIEWER);
+        assert_eq!(
+            user::Entity::find_by_id(oidc_user_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .token_version,
+            2
+        );
+
+        // Delete waits for the shared lock and bumps sessions atomically.
+        let db_a = Database::connect(&url).await.unwrap();
+        let txn_a = db_a.begin().await.unwrap();
+        lock_console_oidc_policy_guard(&txn_a).await.unwrap();
+        let state_delete = state.clone();
+        let provider_id_text = provider.id.to_string();
+        let mapping_id_text = mapping_id.to_string();
+        let delete_task = tokio::spawn(async move {
+            delete_role_mapping(
+                State(state_delete),
+                admin_user(admin_id),
+                axum::extract::Path((provider_id_text, mapping_id_text)),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            !delete_task.is_finished(),
+            "delete role mapping must wait for the shared lock"
+        );
+        txn_a.commit().await.unwrap();
+        delete_task.await.unwrap().unwrap();
+        assert_eq!(
+            user::Entity::find_by_id(oidc_user_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .token_version,
+            3
+        );
+        assert!(console_role_mapping::Entity::find_by_id(mapping_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

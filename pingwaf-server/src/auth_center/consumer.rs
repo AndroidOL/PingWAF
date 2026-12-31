@@ -429,7 +429,9 @@ pub async fn console_enabled_binding_count<C: ConnectionTrait>(
 }
 
 /// Distinct enabled local administrators with a valid Auth Center Console
-/// identity for the current public issuer and an eligible binding.
+/// identity for the current public issuer and an eligible binding. Candidate
+/// bindings are also checked through the local provider/binding config and
+/// secret decryption path; validation errors fail closed.
 pub async fn console_oidc_admin_user_ids<C: ConnectionTrait>(
     db: &C,
 ) -> Result<Vec<Uuid>, String> {
@@ -437,7 +439,7 @@ pub async fn console_oidc_admin_user_ids<C: ConnectionTrait>(
         return Ok(Vec::new());
     };
     let issuer = runtime::issuer(&settings.public_url);
-    let sql = "SELECT DISTINCT u.id AS user_id \
+    let sql = "SELECT DISTINCT u.id AS user_id, b.id AS binding_id \
                FROM console_auth_center_identities i \
                JOIN users u ON u.id = i.user_id \
                JOIN auth_provider_bindings b ON b.id = i.binding_id \
@@ -450,17 +452,44 @@ pub async fn console_oidc_admin_user_ids<C: ConnectionTrait>(
         .query_all(Statement::from_sql_and_values(
             db.get_database_backend(),
             sql,
-            [role::ADMIN.into(), issuer.into()],
+            [role::ADMIN.into(), issuer.clone().into()],
         ))
         .await
         .map_err(|err| format!("auth-center admin query failed: {err}"))?;
-    let mut ids = Vec::with_capacity(rows.len());
+    let mut capable_bindings: HashSet<Uuid> = HashSet::new();
+    let mut incapable_bindings: HashSet<Uuid> = HashSet::new();
+    let mut user_ids: HashSet<Uuid> = HashSet::new();
     for row in rows {
-        let id: Uuid = row.try_get("", "user_id").map_err(|err| {
+        let user_id: Uuid = row.try_get("", "user_id").map_err(|err| {
             format!("auth-center admin query read failed: {err}")
         })?;
-        ids.push(id);
+        let binding_id: Uuid =
+            row.try_get("", "binding_id").map_err(|err| {
+                format!("auth-center admin query read failed: {err}")
+            })?;
+        if incapable_bindings.contains(&binding_id) {
+            continue;
+        }
+        if !capable_bindings.contains(&binding_id) {
+            match load_enabled_console_binding(db, binding_id).await {
+                Ok(Some(loaded)) if loaded.metadata.issuer == issuer => {
+                    capable_bindings.insert(binding_id);
+                },
+                Ok(_) => {
+                    incapable_bindings.insert(binding_id);
+                    continue;
+                },
+                Err(err) => {
+                    return Err(format!(
+                        "auth-center binding validation failed: {err}"
+                    ));
+                },
+            }
+        }
+        user_ids.insert(user_id);
     }
+    let mut ids: Vec<Uuid> = user_ids.into_iter().collect();
+    ids.sort();
     Ok(ids)
 }
 

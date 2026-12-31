@@ -14,7 +14,8 @@ use axum::{Json, Router};
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -34,7 +35,9 @@ use crate::auth_center::settings::{
 use crate::auth_center::{plugin_for, plugin_info, plugins, SECRET_MASK};
 use crate::models::{
     auth_binding_secret, auth_center_code, auth_center_flow,
-    auth_center_setting, auth_provider, auth_provider_binding, site,
+    auth_center_setting, auth_provider, auth_provider_binding,
+    console_auth_center_code, console_auth_center_identity,
+    console_auth_center_state, site,
 };
 
 const MAX_PROVIDER_NAME_LEN: usize = 128;
@@ -1249,7 +1252,7 @@ async fn update_binding(
     )))
 }
 
-async fn delete_binding(
+pub(crate) async fn delete_binding(
     State(state): State<AppState>,
     admin: AdminUser,
     Path(binding_id): Path<String>,
@@ -1258,10 +1261,33 @@ async fn delete_binding(
     let row = load_binding(&state, id).await?;
     let txn = state.db.begin().await?;
     crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
-    let _locked = auth_provider_binding::Entity::find_by_id(id)
+    let locked = auth_provider_binding::Entity::find_by_id(id)
         .lock_exclusive()
         .one(&txn)
         .await?;
+    if locked
+        .as_ref()
+        .is_some_and(|row| row.consumer_kind == "console")
+    {
+        let linked_identities = console_auth_center_identity::Entity::find()
+            .filter(console_auth_center_identity::Column::BindingId.eq(id))
+            .count(&txn)
+            .await?;
+        if linked_identities > 0 {
+            return Err(ApiError::Conflict(
+                "unlink every Auth Center console identity from this binding first"
+                    .into(),
+            ));
+        }
+        console_auth_center_state::Entity::delete_many()
+            .filter(console_auth_center_state::Column::BindingId.eq(id))
+            .exec(&txn)
+            .await?;
+        console_auth_center_code::Entity::delete_many()
+            .filter(console_auth_center_code::Column::BindingId.eq(id))
+            .exec(&txn)
+            .await?;
+    }
     invalidate_flows_for_bindings(&txn, &[id]).await?;
     auth_provider_binding::Entity::delete_by_id(id)
         .exec(&txn)
@@ -1597,6 +1623,69 @@ mod tests {
                 downstream_state text NOT NULL DEFAULT '',
                 created_at timestamptz NOT NULL,
                 expires_at timestamptz NOT NULL
+            )",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE console_auth_settings (
+                id integer PRIMARY KEY,
+                password_enabled boolean NOT NULL DEFAULT true,
+                passkey_enabled boolean NOT NULL DEFAULT true,
+                oidc_enabled boolean NOT NULL DEFAULT false,
+                updated_at timestamptz NOT NULL
+            )",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO console_auth_settings
+             (id, password_enabled, passkey_enabled, oidc_enabled, updated_at)
+             VALUES (1, true, true, false, now())",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE console_auth_center_identities (
+                id uuid PRIMARY KEY,
+                user_id uuid NOT NULL,
+                binding_id uuid NOT NULL,
+                issuer text NOT NULL,
+                subject text NOT NULL,
+                email_at_link text,
+                created_at timestamptz NOT NULL,
+                last_login_at timestamptz
+            )",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE console_auth_center_states (
+                state_hash text PRIMARY KEY,
+                binding_id uuid NOT NULL,
+                nonce text NOT NULL,
+                pkce_verifier text NOT NULL,
+                redirect_after text NOT NULL,
+                link_user_id uuid,
+                initiator_admin_user_id uuid,
+                initiator_token_version bigint,
+                created_at timestamptz NOT NULL,
+                expires_at timestamptz NOT NULL
+            )",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE console_auth_center_codes (
+                code_hash text PRIMARY KEY,
+                user_id uuid NOT NULL,
+                binding_id uuid NOT NULL,
+                identity_id uuid NOT NULL,
+                token_version bigint NOT NULL,
+                redirect_after text NOT NULL,
+                created_at timestamptz NOT NULL,
+                expires_at timestamptz NOT NULL,
+                used_at timestamptz
             )",
         )
         .await

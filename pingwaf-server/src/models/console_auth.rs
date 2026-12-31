@@ -227,6 +227,8 @@ pub mod console_auth_center_codes {
         pub code_hash: String,
         pub user_id: Uuid,
         pub binding_id: Uuid,
+        pub identity_id: Uuid,
+        pub token_version: i64,
         pub redirect_after: String,
         pub created_at: DateTimeUtc,
         pub expires_at: DateTimeUtc,

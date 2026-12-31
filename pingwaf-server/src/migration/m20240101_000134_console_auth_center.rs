@@ -69,6 +69,8 @@ impl MigrationTrait for Migration {
                    code_hash text PRIMARY KEY,
                    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                    binding_id uuid NOT NULL,
+                   identity_id uuid NOT NULL,
+                   token_version bigint NOT NULL,
                    redirect_after text NOT NULL,
                    created_at timestamptz NOT NULL,
                    expires_at timestamptz NOT NULL,

@@ -17,7 +17,7 @@ use chrono::{Duration, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
-    TransactionError, TransactionTrait,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,9 +32,9 @@ use crate::auth_center::consumer as auth_center_consumer;
 use crate::auth_center::consumer::VerifiedConsoleIdentity;
 use crate::models::{
     auth_source, console_auth_center_code, console_auth_center_identity,
-    console_auth_center_state, console_oidc_code, console_oidc_provider,
-    console_oidc_state, console_role_mapping, console_user_identity, role,
-    user,
+    console_auth_center_state, console_auth_setting, console_oidc_code,
+    console_oidc_provider, console_oidc_state, console_role_mapping,
+    console_user_identity, role, user,
 };
 use crate::notify::secretbox;
 
@@ -1205,6 +1205,7 @@ async fn callback_auth_center(
             Some(&cookie_name),
         ));
     }
+    let identity_id = identity_row.id;
     let mut ident_active: console_auth_center_identity::ActiveModel =
         identity_row.into();
     ident_active.last_login_at = Set(Some(Utc::now()));
@@ -1217,6 +1218,8 @@ async fn callback_auth_center(
         code_hash: Set(code_hash),
         user_id: Set(account.id),
         binding_id: Set(binding_id),
+        identity_id: Set(identity_id),
+        token_version: Set(account.token_version),
         redirect_after: Set(row.redirect_after.clone()),
         created_at: Set(now),
         expires_at: Set(now + Duration::seconds(CODE_TTL_SECONDS)),
@@ -1315,49 +1318,154 @@ async fn complete_auth_center_link(
     Ok(Ok(identity_id))
 }
 
+fn invalid_oidc_code_error() -> ApiError {
+    ApiError::Unauthorized("invalid or expired OIDC code".into())
+        .with_code("auth.oidc_invalid_code")
+}
+
+/// Re-validates every state component behind an Auth Center Console code.
+/// The caller must hold the shared Console OIDC policy lock inside a
+/// transaction so unlink/disable operations cannot race the exchange.
+async fn validate_auth_center_code_exchange<C: ConnectionTrait>(
+    conn: &C,
+    user_id: Uuid,
+    binding_id: Uuid,
+    identity_id: Uuid,
+    code_token_version: i64,
+) -> Result<user::Model, ApiError> {
+    let policy = console_auth_setting::Entity::find_by_id(1)
+        .one(conn)
+        .await?;
+    if !policy.is_some_and(|row| row.oidc_enabled) {
+        return Err(invalid_oidc_code_error());
+    }
+    let metadata = match auth_center_consumer::console_binding_metadata(
+        conn, binding_id,
+    )
+    .await
+    {
+        Ok(Some(metadata)) => metadata,
+        Ok(None) => return Err(invalid_oidc_code_error()),
+        Err(err) => {
+            tracing::warn!(
+                binding_id = %binding_id,
+                error = %sanitize_log_error(&err),
+                "console auth-center code exchange metadata validation failed"
+            );
+            return Err(invalid_oidc_code_error());
+        },
+    };
+    let Some(identity) =
+        console_auth_center_identity::Entity::find_by_id(identity_id)
+            .one(conn)
+            .await?
+    else {
+        return Err(invalid_oidc_code_error());
+    };
+    if identity.user_id != user_id
+        || identity.binding_id != binding_id
+        || identity.issuer != metadata.issuer
+    {
+        return Err(invalid_oidc_code_error());
+    }
+    let Some(account) = user::Entity::find_by_id(user_id)
+        .lock_exclusive()
+        .one(conn)
+        .await?
+    else {
+        return Err(invalid_oidc_code_error());
+    };
+    if account.disabled
+        || !role::is_valid(&account.role)
+        || account.token_version != code_token_version
+    {
+        return Err(invalid_oidc_code_error());
+    }
+    Ok(account)
+}
+
 async fn exchange_auth_center_code(
     state: &AppState,
     connect_info: &Option<axum::Extension<crate::tls::ConnInfo>>,
     headers: &HeaderMap,
     raw_code: &str,
 ) -> Result<Option<TokenResponse>, ApiError> {
-    if !state.config.console_auth_center_enabled {
-        return Ok(None);
-    }
     let code = raw_code.trim();
     if code.is_empty() {
         return Ok(None);
     }
     let code_hash = hash_token(code);
-    let row = sea_orm::ConnectionTrait::query_one(
-        &state.db,
+    if !state.config.console_auth_center_enabled {
+        // Consume an already-issued Auth Center code even while the feature
+        // is switched off, so re-enabling cannot revive it. Legacy codes are
+        // absent from this table and fall through unchanged.
+        let consumed = ConnectionTrait::query_one(
+            &state.db,
+            Statement::from_sql_and_values(
+                state.db.get_database_backend(),
+                "UPDATE console_auth_center_codes SET used_at = now() \
+                 WHERE code_hash = $1 AND used_at IS NULL AND expires_at > now() \
+                 RETURNING code_hash",
+                [code_hash.into()],
+            ),
+        )
+        .await?;
+        if consumed.is_some() {
+            return Err(invalid_oidc_code_error());
+        }
+        return Ok(None);
+    }
+    let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
+    let row = ConnectionTrait::query_one(
+        &txn,
         Statement::from_sql_and_values(
-            state.db.get_database_backend(),
+            txn.get_database_backend(),
             "UPDATE console_auth_center_codes SET used_at = now() \
              WHERE code_hash = $1 AND used_at IS NULL AND expires_at > now() \
-             RETURNING user_id, binding_id, redirect_after",
+             RETURNING user_id, binding_id, identity_id, token_version, redirect_after",
             [code_hash.into()],
         ),
     )
     .await?;
     let Some(row) = row else {
+        txn.commit().await?;
         return Ok(None);
     };
     let user_id: Uuid = row.try_get("", "user_id")?;
     let binding_id: Uuid = row.try_get("", "binding_id")?;
+    let identity_id: Uuid = row.try_get("", "identity_id")?;
+    let code_token_version: i64 = row.try_get("", "token_version")?;
     let redirect_after: String = row.try_get("", "redirect_after")?;
-    let account = user::Entity::find_by_id(user_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| {
-            ApiError::Unauthorized("account no longer exists".into())
-        })?;
-    if account.disabled || !role::is_valid(&account.role) {
-        return Err(ApiError::Unauthorized("account is disabled".into()));
-    }
+    let account = match validate_auth_center_code_exchange(
+        &txn,
+        user_id,
+        binding_id,
+        identity_id,
+        code_token_version,
+    )
+    .await
+    {
+        Ok(account) => account,
+        Err(err) => {
+            // Persist the one-time consumption on failure so re-linking or
+            // re-enabling later cannot revive an already redeemed code.
+            txn.commit().await?;
+            return Err(err);
+        },
+    };
+    let mut tokens = match issue_tokens(state, account) {
+        Ok(tokens) => tokens,
+        Err(err) => {
+            txn.commit().await?;
+            return Err(err);
+        },
+    };
+    tokens.redirect_after = Some(safe_next(Some(&redirect_after)));
+    txn.commit().await?;
     let db = state.db.clone();
-    let login_user_id = account.id;
-    let login_email = account.email.clone();
+    let login_user_id = user_id;
+    let login_email = tokens.user.email.clone();
     let peer = connect_info.as_ref().map(|info| info.0.peer_addr.ip());
     let headers = headers.clone();
     tokio::spawn(async move {
@@ -1373,8 +1481,6 @@ async fn exchange_auth_center_code(
         )
         .await;
     });
-    let mut tokens = issue_tokens(state, account)?;
-    tokens.redirect_after = Some(safe_next(Some(&redirect_after)));
     Ok(Some(tokens))
 }
 
@@ -1414,8 +1520,13 @@ async fn resolve_identity(
         active_identity.update(&state.db).await?;
 
         if account.auth_source == auth_source::OIDC {
-            let role = role_for_claims(state, provider.id, claims).await?;
-            return sync_role(state, account, role).await;
+            return sync_role_for_claims(
+                state,
+                account.id,
+                provider.id,
+                claims,
+            )
+            .await;
         }
         return Ok(account);
     }
@@ -1434,18 +1545,6 @@ async fn resolve_identity(
         ));
     }
     let email = normalise_email(email)?;
-    let role = role_for_claims(state, provider.id, claims).await?;
-    if user::Entity::find()
-        .filter(user::Column::Email.eq(email.clone()))
-        .one(&state.db)
-        .await?
-        .is_some()
-    {
-        return Err(ApiError::Conflict(
-            "a local account with this email already exists; link the identity explicitly"
-                .into(),
-        ));
-    }
     let name = oidc::claim_str(claims, "name")
         .or_else(|| oidc::claim_str(claims, "preferred_username"))
         .map(|value| value.chars().take(100).collect::<String>());
@@ -1457,58 +1556,56 @@ async fn resolve_identity(
     let now = Utc::now();
     let user_id = Uuid::new_v4();
     let provider_id = provider.id;
-    let account = state
-        .db
-        .transaction::<_, user::Model, ApiError>(|txn| {
-            let email = email.clone();
-            let name = name.clone();
-            let role = role.clone();
-            let password_hash = password_hash.clone();
-            let issuer = issuer.to_string();
-            let subject = subject.to_string();
-            Box::pin(async move {
-                let account = user::ActiveModel {
-                    id: Set(user_id),
-                    email: Set(email),
-                    password_hash: Set(password_hash),
-                    auth_source: Set(auth_source::OIDC.to_string()),
-                    break_glass: Set(false),
-                    name: Set(name),
-                    role: Set(role),
-                    disabled: Set(false),
-                    must_change_password: Set(false),
-                    token_version: Set(0),
-                    created_at: Set(now),
-                    updated_at: Set(now),
-                }
-                .insert(txn)
-                .await?;
-                console_user_identity::ActiveModel {
-                    id: Set(Uuid::new_v4()),
-                    user_id: Set(account.id),
-                    provider_id: Set(provider_id),
-                    issuer: Set(issuer),
-                    subject: Set(subject),
-                    email_at_link: Set(Some(account.email.clone())),
-                    created_at: Set(now),
-                    last_login_at: Set(Some(now)),
-                }
-                .insert(txn)
-                .await?;
-                Ok(account)
-            })
-        })
-        .await
-        .map_err(|err| match err {
-            TransactionError::Connection(db) => ApiError::from(db),
-            TransactionError::Transaction(api) => api,
-        })?;
+    let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
+    let role = role_for_claims(&txn, provider.id, claims).await?;
+    if user::Entity::find()
+        .filter(user::Column::Email.eq(email.clone()))
+        .one(&txn)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::Conflict(
+            "a local account with this email already exists; link the identity explicitly"
+                .into(),
+        ));
+    }
+    let account = user::ActiveModel {
+        id: Set(user_id),
+        email: Set(email),
+        password_hash: Set(password_hash),
+        auth_source: Set(auth_source::OIDC.to_string()),
+        break_glass: Set(false),
+        name: Set(name),
+        role: Set(role),
+        disabled: Set(false),
+        must_change_password: Set(false),
+        token_version: Set(0),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&txn)
+    .await?;
+    console_user_identity::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        user_id: Set(account.id),
+        provider_id: Set(provider_id),
+        issuer: Set(issuer.to_string()),
+        subject: Set(subject.to_string()),
+        email_at_link: Set(Some(account.email.clone())),
+        created_at: Set(now),
+        last_login_at: Set(Some(now)),
+    }
+    .insert(&txn)
+    .await?;
+    crate::api::console_auth::enforce_oidc_only_invariant(state, &txn).await?;
+    txn.commit().await?;
     tracing::info!(user_id = %account.id, provider_id = %provider.id, "console OIDC user auto-provisioned");
     Ok(account)
 }
 
-async fn role_for_claims(
-    state: &AppState,
+async fn role_for_claims<C: ConnectionTrait>(
+    conn: &C,
     provider_id: Uuid,
     claims: &Value,
 ) -> Result<String, ApiError> {
@@ -1517,7 +1614,7 @@ async fn role_for_claims(
         .filter(console_role_mapping::Column::Enabled.eq(true))
         .order_by_asc(console_role_mapping::Column::Priority)
         .order_by_asc(console_role_mapping::Column::Id)
-        .all(&state.db)
+        .all(conn)
         .await?;
     for mapping in mappings {
         let Some(value) = oidc::claim_path(claims, &mapping.claim) else {
@@ -1568,29 +1665,32 @@ fn value_contains(value: &Value, expected: &str) -> bool {
     }
 }
 
-async fn sync_role(
+async fn sync_role_for_claims(
     state: &AppState,
-    account: user::Model,
-    mapped: String,
+    account_id: Uuid,
+    provider_id: Uuid,
+    claims: &Value,
 ) -> Result<user::Model, ApiError> {
-    if !role::is_valid(&mapped) {
-        return Err(ApiError::Forbidden(
-            "mapping selected an unknown role".into(),
-        ));
-    }
-    if account.role == mapped {
-        return Ok(account);
-    }
     let txn = state.db.begin().await?;
     crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
-    let Some(account) = user::Entity::find_by_id(account.id)
+    let Some(account) = user::Entity::find_by_id(account_id)
         .lock_exclusive()
         .one(&txn)
         .await?
     else {
         return Err(ApiError::Forbidden("account no longer exists".into()));
     };
+    if account.disabled {
+        return Err(ApiError::Forbidden("account is disabled".into()));
+    }
+    let mapped = role_for_claims(&txn, provider_id, claims).await?;
+    if !role::is_valid(&mapped) {
+        return Err(ApiError::Forbidden(
+            "mapping selected an unknown role".into(),
+        ));
+    }
     if account.role == mapped {
+        txn.commit().await?;
         return Ok(account);
     }
     if account.role == role::ADMIN && !account.disabled {
@@ -1889,11 +1989,13 @@ mod pg_tests {
     use crate::migration::Migrator;
     use crate::models::{
         auth_center_setting, auth_provider, auth_provider_binding,
-        console_auth_center_code, console_auth_center_state,
+        console_auth_center_code, console_auth_center_state, console_oidc_code,
+        console_oidc_provider, console_role_mapping, console_user_identity,
     };
     use sea_orm::{ActiveModelTrait, ConnectionTrait, Database, EntityTrait};
     use sea_orm_migration::MigratorTrait;
     use serde_json::json;
+    use std::sync::Arc;
 
     async fn test_state() -> (sea_orm::DatabaseConnection, AppState) {
         let url = std::env::var("PINGWAF_TEST_DATABASE_URL").expect(
@@ -1910,6 +2012,11 @@ mod pg_tests {
         db.execute_unprepared("DELETE FROM console_auth_center_codes")
             .await
             .unwrap();
+        db.execute_unprepared(
+            "UPDATE console_auth_settings SET oidc_enabled = true WHERE id = 1",
+        )
+        .await
+        .unwrap();
         let state = AppState::new(
             db.clone(),
             ServerConfig {
@@ -1983,6 +2090,868 @@ mod pg_tests {
         .insert(db)
         .await
         .unwrap()
+    }
+
+    async fn reset_console_auth_rows(db: &sea_orm::DatabaseConnection) {
+        db.execute_unprepared(
+            "UPDATE console_auth_settings SET password_enabled = true, \
+             passkey_enabled = true, oidc_enabled = false WHERE id = 1",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared("DELETE FROM console_role_mappings")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_user_identities")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_oidc_states")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_oidc_codes")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_oidc_providers")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_auth_center_identities")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_auth_center_states")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM console_auth_center_codes")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM auth_provider_bindings")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM auth_providers")
+            .await
+            .unwrap();
+    }
+
+    async fn seed_oidc_user_with_identity(
+        db: &sea_orm::DatabaseConnection,
+        provider_id: uuid::Uuid,
+        issuer: &str,
+        subject: &str,
+        role_value: &str,
+    ) -> (user::Model, uuid::Uuid) {
+        let now = Utc::now();
+        let id = uuid::Uuid::new_v4();
+        let account = user::ActiveModel {
+            id: Set(id),
+            email: Set(format!("{id}@example.com")),
+            password_hash: Set("hash".into()),
+            auth_source: Set(auth_source::OIDC.into()),
+            break_glass: Set(false),
+            name: Set(None),
+            role: Set(role_value.into()),
+            disabled: Set(false),
+            must_change_password: Set(false),
+            token_version: Set(0),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let identity_id = uuid::Uuid::new_v4();
+        console_user_identity::ActiveModel {
+            id: Set(identity_id),
+            user_id: Set(id),
+            provider_id: Set(provider_id),
+            issuer: Set(issuer.into()),
+            subject: Set(subject.into()),
+            email_at_link: Set(None),
+            created_at: Set(now),
+            last_login_at: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        (account, identity_id)
+    }
+
+    async fn seed_legacy_provider(
+        db: &sea_orm::DatabaseConnection,
+        issuer: &str,
+    ) -> console_oidc_provider::Model {
+        let now = Utc::now();
+        let id = uuid::Uuid::new_v4();
+        console_oidc_provider::ActiveModel {
+            id: Set(id),
+            name: Set(format!("legacy-{id}")),
+            enabled: Set(true),
+            issuer: Set(issuer.into()),
+            client_id: Set("legacy-client".into()),
+            client_secret: Set(String::new()),
+            scopes: Set(json!(["openid", "email", "profile"])),
+            auto_provision: Set(false),
+            allow_private_network: Set(false),
+            allow_insecure_http: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PINGWAF_TEST_DATABASE_URL pointing at a throwaway PostgreSQL"]
+    async fn legacy_role_mapping_changes_are_serialized_with_oidc_login() {
+        let url = std::env::var("PINGWAF_TEST_DATABASE_URL").expect(
+            "set PINGWAF_TEST_DATABASE_URL to a throwaway PostgreSQL database",
+        );
+        let db = Database::connect(&url).await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        reset_console_auth_rows(&db).await;
+
+        let provider =
+            seed_legacy_provider(&db, "https://legacy.example.com").await;
+        let (account, _) = seed_oidc_user_with_identity(
+            &db,
+            provider.id,
+            &provider.issuer,
+            "subject-1",
+            role::VIEWER,
+        )
+        .await;
+        let mapping_id = uuid::Uuid::new_v4();
+        let now = Utc::now();
+        console_role_mapping::ActiveModel {
+            id: Set(mapping_id),
+            provider_id: Set(provider.id),
+            claim: Set("role".into()),
+            operator: Set("eq".into()),
+            value: Set("admins".into()),
+            role: Set(role::ADMIN.into()),
+            priority: Set(1),
+            enabled: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let claims = json!({
+            "iss": provider.issuer,
+            "sub": "subject-1",
+            "role": "admins"
+        });
+
+        // Update race: the mapping is changed to viewer in an uncommitted
+        // transaction holding the shared lock. The login must wait before
+        // reading the mapping and then pick up viewer, never the stale admin.
+        let db_a = Database::connect(&url).await.unwrap();
+        let txn_a = db_a.begin().await.unwrap();
+        crate::api::console_auth::lock_console_oidc_policy_guard(&txn_a)
+            .await
+            .unwrap();
+        txn_a
+            .execute_unprepared(&format!(
+                "UPDATE console_role_mappings SET role = 'viewer' WHERE id = '{mapping_id}'"
+            ))
+            .await
+            .unwrap();
+        let db_b = Database::connect(&url).await.unwrap();
+        let state_b = AppState::new(
+            db_b.clone(),
+            ServerConfig {
+                public_url: Some("https://console.test".into()),
+                ..Default::default()
+            },
+            AgentRegistry::new(),
+        );
+        let provider_for_login = provider.clone();
+        let claims_for_login = claims.clone();
+        let login = tokio::spawn(async move {
+            resolve_identity(&state_b, &provider_for_login, &claims_for_login)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !login.is_finished(),
+            "login must wait for the shared role mapping lock"
+        );
+        txn_a.commit().await.unwrap();
+        let logged_in = login
+            .await
+            .unwrap()
+            .expect("login should succeed after mapping update commits");
+        assert_eq!(
+            logged_in.role,
+            role::VIEWER,
+            "login must recompute the role mapping under the lock"
+        );
+        assert_eq!(logged_in.token_version, 0);
+
+        // Delete race: the mapping is deleted in an uncommitted transaction
+        // holding the shared lock. The login must see the deletion and fail
+        // closed instead of reusing the pre-delete admin role.
+        db.execute_unprepared(&format!(
+            "UPDATE console_role_mappings SET role = 'admin' WHERE id = '{mapping_id}'"
+        ))
+        .await
+        .unwrap();
+        let db_a = Database::connect(&url).await.unwrap();
+        let txn_a = db_a.begin().await.unwrap();
+        crate::api::console_auth::lock_console_oidc_policy_guard(&txn_a)
+            .await
+            .unwrap();
+        txn_a
+            .execute_unprepared(&format!(
+                "DELETE FROM console_role_mappings WHERE id = '{mapping_id}'"
+            ))
+            .await
+            .unwrap();
+        let db_b = Database::connect(&url).await.unwrap();
+        let state_b = AppState::new(
+            db_b.clone(),
+            ServerConfig {
+                public_url: Some("https://console.test".into()),
+                ..Default::default()
+            },
+            AgentRegistry::new(),
+        );
+        let provider_for_login = provider.clone();
+        let claims_for_login = claims.clone();
+        let login = tokio::spawn(async move {
+            resolve_identity(&state_b, &provider_for_login, &claims_for_login)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !login.is_finished(),
+            "login must wait for the shared role mapping delete lock"
+        );
+        txn_a.commit().await.unwrap();
+        let result = login.await.unwrap();
+        assert!(
+            result.is_err(),
+            "login must fail closed after its role mapping is deleted"
+        );
+        let fresh = user::Entity::find_by_id(account.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.role, role::VIEWER);
+    }
+
+    async fn insert_auth_center_identity(
+        db: &sea_orm::DatabaseConnection,
+        user_id: uuid::Uuid,
+        binding_id: uuid::Uuid,
+        issuer: &str,
+        subject: &str,
+    ) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        let now = Utc::now();
+        console_auth_center_identity::ActiveModel {
+            id: Set(id),
+            user_id: Set(user_id),
+            binding_id: Set(binding_id),
+            issuer: Set(issuer.into()),
+            subject: Set(subject.into()),
+            email_at_link: Set(None),
+            created_at: Set(now),
+            last_login_at: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn insert_auth_center_code(
+        db: &sea_orm::DatabaseConnection,
+        code: &str,
+        user_id: uuid::Uuid,
+        binding_id: uuid::Uuid,
+        identity_id: uuid::Uuid,
+        token_version: i64,
+        redirect_after: &str,
+    ) -> String {
+        let now = Utc::now();
+        let code_hash = hash_token(code);
+        console_auth_center_code::ActiveModel {
+            code_hash: Set(code_hash.clone()),
+            user_id: Set(user_id),
+            binding_id: Set(binding_id),
+            identity_id: Set(identity_id),
+            token_version: Set(token_version),
+            redirect_after: Set(redirect_after.into()),
+            created_at: Set(now),
+            expires_at: Set(now + Duration::minutes(1)),
+            used_at: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        code_hash
+    }
+
+    async fn fresh_user(
+        db: &sea_orm::DatabaseConnection,
+        id: uuid::Uuid,
+    ) -> user::Model {
+        user::Entity::find_by_id(id).one(db).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PINGWAF_TEST_DATABASE_URL pointing at a throwaway PostgreSQL"]
+    async fn console_auth_center_code_exchange_revalidates_state_and_unlink_is_locked(
+    ) {
+        let url = std::env::var("PINGWAF_TEST_DATABASE_URL").expect(
+            "set PINGWAF_TEST_DATABASE_URL to a throwaway PostgreSQL database",
+        );
+        let db = Database::connect(&url).await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        reset_console_auth_rows(&db).await;
+        let now = Utc::now();
+        let settings = auth_center_setting::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut settings_active: auth_center_setting::ActiveModel =
+            settings.into();
+        settings_active.enabled = Set(true);
+        settings_active.public_url = Set("https://console.test".into());
+        settings_active.master_secret = Set("legacy-master".into());
+        settings_active.private_key_der_b64 = Set("legacy-key".into());
+        settings_active.jwk_x = Set("x".into());
+        settings_active.jwk_y = Set("y".into());
+        settings_active.kid = Set("kid".into());
+        settings_active.updated_at = Set(now);
+        settings_active.update(&db).await.unwrap();
+        db.execute_unprepared(
+            "UPDATE console_auth_settings SET oidc_enabled = true WHERE id = 1",
+        )
+        .await
+        .unwrap();
+
+        let binding_id = uuid::Uuid::new_v4();
+        seed_binding(&db, binding_id, "binding").await;
+        let binding = auth_provider_binding::Entity::find_by_id(binding_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let provider_id = binding.provider_id;
+        let target = seed_user(&db, role::VIEWER, false, 0).await;
+        let admin = seed_user(&db, role::ADMIN, false, 0).await;
+        let admin_user = crate::auth::AdminUser(crate::auth::AuthUser::new(
+            admin.id,
+            "admin@example.com",
+            "admin",
+        ));
+        let issuer = "https://console.test/auth-center";
+        let mut identity_id = insert_auth_center_identity(
+            &db,
+            target.id,
+            binding_id,
+            issuer,
+            "subject-1",
+        )
+        .await;
+        let state = AppState::new(
+            db.clone(),
+            ServerConfig {
+                console_auth_center_enabled: true,
+                public_url: Some("https://console.test".into()),
+                ..Default::default()
+            },
+            AgentRegistry::new(),
+        );
+        let connect_info: Option<axum::Extension<crate::tls::ConnInfo>> = None;
+        let headers = HeaderMap::new();
+
+        // 1) A valid code exchanges once and returns the server-side target.
+        let valid_hash = insert_auth_center_code(
+            &db,
+            "code-valid",
+            target.id,
+            binding_id,
+            identity_id,
+            0,
+            "/sites?tab=1",
+        )
+        .await;
+        let valid_tokens = exchange_auth_center_code(
+            &state,
+            &connect_info,
+            &headers,
+            "code-valid",
+        )
+        .await
+        .unwrap()
+        .expect("valid code should exchange");
+        assert_eq!(
+            valid_tokens.redirect_after.as_deref(),
+            Some("/sites?tab=1")
+        );
+        let valid_row =
+            console_auth_center_code::Entity::find_by_id(valid_hash)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(valid_row.used_at.is_some());
+
+        // 2) Unlinking the identity revokes both existing tokens and
+        // unconsumed codes issued before the unlink.
+        let unlink_hash = insert_auth_center_code(
+            &db,
+            "code-unlink",
+            target.id,
+            binding_id,
+            identity_id,
+            fresh_user(&db, target.id).await.token_version,
+            "/dashboard",
+        )
+        .await;
+        crate::api::console_auth::delete_auth_center_identity(
+            State(state.clone()),
+            admin_user.clone(),
+            axum::extract::Path((
+                target.id.to_string(),
+                identity_id.to_string(),
+            )),
+        )
+        .await
+        .unwrap();
+        let unlink_exchange = exchange_auth_center_code(
+            &state,
+            &connect_info,
+            &headers,
+            "code-unlink",
+        )
+        .await;
+        assert!(
+            unlink_exchange.is_err(),
+            "unlinked identity must reject an old code"
+        );
+        let unlink_row =
+            console_auth_center_code::Entity::find_by_id(unlink_hash)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(unlink_row.used_at.is_some());
+        let after_unlink = fresh_user(&db, target.id).await;
+        let old_claims = crate::auth::verify_token(
+            &valid_tokens.access_token,
+            state.jwt_secret(),
+        )
+        .unwrap();
+        assert!(
+            !crate::auth::token_version_valid(old_claims.ver, &after_unlink),
+            "tokens issued before unlink must become invalid"
+        );
+
+        // Re-link for the remaining scenarios with the bumped token version.
+        identity_id = insert_auth_center_identity(
+            &db,
+            target.id,
+            binding_id,
+            issuer,
+            "subject-2",
+        )
+        .await;
+        let current_version = after_unlink.token_version;
+
+        // 3) Disabled binding.
+        let binding_hash = insert_auth_center_code(
+            &db,
+            "code-binding-disabled",
+            target.id,
+            binding_id,
+            identity_id,
+            current_version,
+            "/dashboard",
+        )
+        .await;
+        db.execute_unprepared(&format!(
+            "UPDATE auth_provider_bindings SET enabled = false WHERE id = '{binding_id}'"
+        ))
+        .await
+        .unwrap();
+        assert!(exchange_auth_center_code(
+            &state,
+            &connect_info,
+            &headers,
+            "code-binding-disabled",
+        )
+        .await
+        .is_err());
+        let binding_row =
+            console_auth_center_code::Entity::find_by_id(binding_hash)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(binding_row.used_at.is_some());
+        db.execute_unprepared(&format!(
+            "UPDATE auth_provider_bindings SET enabled = true WHERE id = '{binding_id}'"
+        ))
+        .await
+        .unwrap();
+
+        // 4) Disabled provider.
+        insert_auth_center_code(
+            &db,
+            "code-provider-disabled",
+            target.id,
+            binding_id,
+            identity_id,
+            current_version,
+            "/dashboard",
+        )
+        .await;
+        db.execute_unprepared(&format!(
+            "UPDATE auth_providers SET enabled = false WHERE id = '{provider_id}'"
+        ))
+        .await
+        .unwrap();
+        assert!(exchange_auth_center_code(
+            &state,
+            &connect_info,
+            &headers,
+            "code-provider-disabled",
+        )
+        .await
+        .is_err());
+        db.execute_unprepared(&format!(
+            "UPDATE auth_providers SET enabled = true WHERE id = '{provider_id}'"
+        ))
+        .await
+        .unwrap();
+
+        // 5) Disabled Auth Center platform settings.
+        insert_auth_center_code(
+            &db,
+            "code-platform-disabled",
+            target.id,
+            binding_id,
+            identity_id,
+            current_version,
+            "/dashboard",
+        )
+        .await;
+        db.execute_unprepared(
+            "UPDATE auth_center_settings SET enabled = false WHERE id = 1",
+        )
+        .await
+        .unwrap();
+        assert!(exchange_auth_center_code(
+            &state,
+            &connect_info,
+            &headers,
+            "code-platform-disabled",
+        )
+        .await
+        .is_err());
+        db.execute_unprepared(
+            "UPDATE auth_center_settings SET enabled = true WHERE id = 1",
+        )
+        .await
+        .unwrap();
+
+        // 6) Disabled Console OIDC login policy.
+        insert_auth_center_code(
+            &db,
+            "code-policy-disabled",
+            target.id,
+            binding_id,
+            identity_id,
+            current_version,
+            "/dashboard",
+        )
+        .await;
+        db.execute_unprepared(
+            "UPDATE console_auth_settings SET oidc_enabled = false WHERE id = 1",
+        )
+        .await
+        .unwrap();
+        assert!(exchange_auth_center_code(
+            &state,
+            &connect_info,
+            &headers,
+            "code-policy-disabled",
+        )
+        .await
+        .is_err());
+        db.execute_unprepared(
+            "UPDATE console_auth_settings SET oidc_enabled = true WHERE id = 1",
+        )
+        .await
+        .unwrap();
+
+        // 7) token_version changed after the code was issued.
+        insert_auth_center_code(
+            &db,
+            "code-version-bumped",
+            target.id,
+            binding_id,
+            identity_id,
+            current_version,
+            "/dashboard",
+        )
+        .await;
+        db.execute_unprepared(&format!(
+            "UPDATE users SET token_version = token_version + 1 WHERE id = '{}'",
+            target.id
+        ))
+        .await
+        .unwrap();
+        assert!(exchange_auth_center_code(
+            &state,
+            &connect_info,
+            &headers,
+            "code-version-bumped",
+        )
+        .await
+        .is_err());
+        let current_version = fresh_user(&db, target.id).await.token_version;
+
+        // 8) Feature flag off consumes an issued Auth Center code; legacy
+        // codes still exchange through the original path.
+        let flag_hash = insert_auth_center_code(
+            &db,
+            "code-flag-off",
+            target.id,
+            binding_id,
+            identity_id,
+            current_version,
+            "/dashboard",
+        )
+        .await;
+        let disabled_state = AppState::new(
+            state.db.clone(),
+            ServerConfig {
+                console_auth_center_enabled: false,
+                public_url: Some("https://console.test".into()),
+                ..Default::default()
+            },
+            AgentRegistry::new(),
+        );
+        assert!(exchange_auth_center_code(
+            &disabled_state,
+            &connect_info,
+            &headers,
+            "code-flag-off",
+        )
+        .await
+        .is_err());
+        let flag_row = console_auth_center_code::Entity::find_by_id(flag_hash)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(flag_row.used_at.is_some());
+
+        let legacy_now = Utc::now();
+        console_oidc_code::ActiveModel {
+            code_hash: Set(hash_token("legacy-off-code")),
+            user_id: Set(target.id),
+            provider_id: Set(None),
+            created_at: Set(legacy_now),
+            expires_at: Set(legacy_now + Duration::minutes(1)),
+            used_at: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let legacy_tokens = exchange(
+            State(disabled_state.clone()),
+            None,
+            HeaderMap::new(),
+            Json(ExchangeRequest {
+                code: "legacy-off-code".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(legacy_tokens.0.user.id, target.id);
+        assert!(legacy_tokens.0.redirect_after.is_none());
+
+        // 9) Two independent PostgreSQL connections: an uncommitted unlink
+        // holds the shared lock while exchange tries to redeem an old code.
+        let race_hash = insert_auth_center_code(
+            &db,
+            "code-race",
+            target.id,
+            binding_id,
+            identity_id,
+            current_version,
+            "/dashboard",
+        )
+        .await;
+        let db_a = Database::connect(&url).await.unwrap();
+        let txn_a = db_a.begin().await.unwrap();
+        crate::api::console_auth::lock_console_oidc_policy_guard(&txn_a)
+            .await
+            .unwrap();
+        txn_a
+            .execute_unprepared(&format!(
+                "DELETE FROM console_auth_center_identities WHERE id = '{identity_id}'"
+            ))
+            .await
+            .unwrap();
+        txn_a
+            .execute_unprepared(&format!(
+                "UPDATE users SET token_version = token_version + 1 WHERE id = '{}'",
+                target.id
+            ))
+            .await
+            .unwrap();
+        let db_b = Database::connect(&url).await.unwrap();
+        let state_b = AppState::new(
+            db_b.clone(),
+            ServerConfig {
+                console_auth_center_enabled: true,
+                public_url: Some("https://console.test".into()),
+                ..Default::default()
+            },
+            AgentRegistry::new(),
+        );
+        let race_headers = headers.clone();
+        let race = tokio::spawn(async move {
+            let connect_info: Option<axum::Extension<crate::tls::ConnInfo>> =
+                None;
+            exchange_auth_center_code(
+                &state_b,
+                &connect_info,
+                &race_headers,
+                "code-race",
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !race.is_finished(),
+            "exchange must wait on the shared lock held by unlink"
+        );
+        txn_a.commit().await.unwrap();
+        let race_result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), race)
+                .await
+                .expect("exchange timed out")
+                .unwrap();
+        assert!(
+            race_result.is_err(),
+            "exchange must fail after the concurrent unlink commits"
+        );
+        let race_row = console_auth_center_code::Entity::find_by_id(race_hash)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(race_row.used_at.is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PINGWAF_TEST_DATABASE_URL pointing at a throwaway PostgreSQL"]
+    async fn concurrent_admin_links_for_same_identity_allow_only_one() {
+        let url = std::env::var("PINGWAF_TEST_DATABASE_URL").expect(
+            "set PINGWAF_TEST_DATABASE_URL to a throwaway PostgreSQL database",
+        );
+        let db = Database::connect(&url).await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        reset_console_auth_rows(&db).await;
+        let now = Utc::now();
+        let settings = auth_center_setting::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut settings_active: auth_center_setting::ActiveModel =
+            settings.into();
+        settings_active.enabled = Set(true);
+        settings_active.public_url = Set("https://console.test".into());
+        settings_active.master_secret = Set("legacy-master".into());
+        settings_active.private_key_der_b64 = Set("legacy-key".into());
+        settings_active.jwk_x = Set("x".into());
+        settings_active.jwk_y = Set("y".into());
+        settings_active.kid = Set("kid".into());
+        settings_active.updated_at = Set(now);
+        settings_active.update(&db).await.unwrap();
+
+        let binding_id = uuid::Uuid::new_v4();
+        seed_binding(&db, binding_id, "binding").await;
+        let admin = seed_user(&db, role::ADMIN, false, 0).await;
+        let target_a = seed_user(&db, role::VIEWER, false, 0).await;
+        let target_b = seed_user(&db, role::VIEWER, false, 0).await;
+        let identity = VerifiedConsoleIdentity {
+            issuer: "https://console.test/auth-center".into(),
+            subject: "subject-race".into(),
+            email: Some("race@example.com".into()),
+            name: None,
+            claims: json!({"sub": "subject-race"}),
+        };
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let db_a = Database::connect(&url).await.unwrap();
+        let db_b = Database::connect(&url).await.unwrap();
+        let make_state = |db: sea_orm::DatabaseConnection| {
+            AppState::new(
+                db,
+                ServerConfig {
+                    console_auth_center_enabled: true,
+                    public_url: Some("https://console.test".into()),
+                    ..Default::default()
+                },
+                AgentRegistry::new(),
+            )
+        };
+        let state_a = make_state(db_a);
+        let state_b = make_state(db_b);
+        let barrier_a = barrier.clone();
+        let barrier_b = barrier.clone();
+        let identity_a = identity.clone();
+        let identity_b = identity.clone();
+        let task_a = tokio::spawn(async move {
+            barrier_a.wait().await;
+            complete_auth_center_link(
+                &state_a,
+                binding_id,
+                target_a.id,
+                admin.id,
+                admin.token_version,
+                &identity_a,
+            )
+            .await
+        });
+        let task_b = tokio::spawn(async move {
+            barrier_b.wait().await;
+            complete_auth_center_link(
+                &state_b,
+                binding_id,
+                target_b.id,
+                admin.id,
+                admin.token_version,
+                &identity_b,
+            )
+            .await
+        });
+        let result_a = task_a.await.unwrap().unwrap();
+        let result_b = task_b.await.unwrap().unwrap();
+        match (result_a, result_b) {
+            (Ok(_), Err("identity_already_linked"))
+            | (Err("identity_already_linked"), Ok(_)) => {},
+            other => {
+                panic!("exactly one concurrent link must win, got {other:?}")
+            },
+        }
+        let count = console_auth_center_identity::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]
@@ -2221,6 +3190,8 @@ mod pg_tests {
             code_hash: Set(code_hash.clone()),
             user_id: Set(target.id),
             binding_id: Set(binding_id),
+            identity_id: Set(created_id),
+            token_version: Set(target.token_version),
             redirect_after: Set("/sites?tab=1".into()),
             created_at: Set(now),
             expires_at: Set(now + Duration::minutes(1)),

@@ -22,8 +22,9 @@ use axum::Router;
 use std::collections::HashMap;
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -49,6 +50,8 @@ pub struct ProviderView {
     pub id: Uuid,
     pub name: String,
     pub enabled: bool,
+    /// Explicit opt-in for reaching private-network IdPs from the portal.
+    pub allow_private_network: bool,
     pub issuer: String,
     pub client_id: String,
     /// `"***"` when a secret is stored, `""` when it is not.
@@ -69,6 +72,8 @@ pub struct CreateProviderRequest {
     pub name: String,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub allow_private_network: Option<bool>,
     pub issuer: String,
     pub client_id: String,
     #[serde(default)]
@@ -83,6 +88,8 @@ pub struct UpdateProviderRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub allow_private_network: Option<bool>,
     #[serde(default)]
     pub issuer: Option<String>,
     #[serde(default)]
@@ -145,6 +152,7 @@ fn view_of(
         id: row.id,
         name: row.name.clone(),
         enabled: row.enabled,
+        allow_private_network: row.allow_private_network,
         issuer: row.issuer.clone(),
         client_id: row.client_id.clone(),
         client_secret: mask_secret(&row.client_secret),
@@ -179,7 +187,8 @@ async fn create(
             "'{name}' is reserved for the unified auth provider"
         )));
     }
-    let issuer = validate_issuer(&payload.issuer)?;
+    let allow_private_network = payload.allow_private_network.unwrap_or(false);
+    let issuer = validate_issuer(&payload.issuer, allow_private_network)?;
     let client_id = validate_client_id(&payload.client_id)?;
     let scopes = normalize_scopes(payload.scopes.unwrap_or_default())?;
     let client_secret = payload.client_secret.unwrap_or_default();
@@ -208,6 +217,7 @@ async fn create(
         id: Set(Uuid::new_v4()),
         name: Set(name),
         enabled: Set(payload.enabled.unwrap_or(true)),
+        allow_private_network: Set(allow_private_network),
         issuer: Set(issuer),
         client_id: Set(client_id),
         client_secret: Set(client_secret),
@@ -243,7 +253,17 @@ async fn update(
                 .to_string(),
         ));
     }
-    let row = load(&state, id).await?;
+    let txn = state.db.begin().await?;
+    // Lock order: unified_auth settings row, then the provider row. The
+    // settings update path uses the same order and locks a selected provider
+    // shared, so a concurrent selection cannot observe a stale enabled/issuer
+    // value while this update commits.
+    crate::api::unified_auth::lock_unified_auth_settings(&txn).await?;
+    let row = oidc_provider::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("provider not found".to_string()))?;
 
     let mut name = row.name.clone();
     if let Some(submitted) = payload.name {
@@ -258,7 +278,7 @@ async fn update(
         if candidate != row.name {
             let taken = oidc_provider::Entity::find()
                 .filter(oidc_provider::Column::Name.eq(candidate.as_str()))
-                .one(&state.db)
+                .one(&txn)
                 .await?
                 .is_some();
             if taken {
@@ -270,20 +290,32 @@ async fn update(
         name = candidate;
     }
 
-    let mut issuer = row.issuer.clone();
-    if let Some(submitted) = payload.issuer {
-        issuer = validate_issuer(&submitted)?;
-    }
+    let allow_private_network = payload
+        .allow_private_network
+        .unwrap_or(row.allow_private_network);
+    let issuer = match payload.issuer.as_deref() {
+        Some(submitted) => {
+            let normalized = validate_issuer_syntax(submitted)?;
+            let changed = normalized.trim_end_matches('/')
+                != row.issuer.trim_end_matches('/');
+            if changed {
+                validate_issuer_network_policy(
+                    &normalized,
+                    allow_private_network,
+                )?;
+            }
+            normalized
+        },
+        None => row.issuer.trim_end_matches('/').to_string(),
+    };
     let mut client_id = row.client_id.clone();
     if let Some(submitted) = payload.client_id {
         client_id = validate_client_id(&submitted)?;
     }
 
     if payload.enabled == Some(false)
-        && crate::api::unified_auth::provider_is_active_external_idp(
-            &state.db, id,
-        )
-        .await?
+        && crate::api::unified_auth::provider_is_active_external_idp(&txn, id)
+            .await?
     {
         return Err(ApiError::Conflict(
             "this provider is the unified auth portal's external IdP; switch the portal to another provider or local login first"
@@ -316,7 +348,7 @@ async fn update(
         Some(submitted) => normalize_scopes(submitted)?,
         None => crate::api::site_oidc::decode_scopes(&row.scopes)?,
     };
-    if crate::api::unified_auth::provider_is_referenced(&state.db, id).await? {
+    if crate::api::unified_auth::provider_is_referenced(&txn, id).await? {
         crate::api::unified_auth::validate_external_idp_issuer(&issuer)?;
     }
     let issuer_changed =
@@ -327,6 +359,7 @@ async fn update(
     if let Some(enabled) = payload.enabled {
         active.enabled = Set(enabled);
     }
+    active.allow_private_network = Set(allow_private_network);
     active.issuer = Set(issuer);
     active.client_id = Set(client_id);
     active.client_secret = Set(client_secret);
@@ -334,14 +367,13 @@ async fn update(
         ApiError::Internal(format!("failed to encode scopes: {err}"))
     })?);
     active.updated_at = Set(chrono::Utc::now());
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&txn).await?;
 
     if issuer_changed {
-        crate::api::unified_auth::revoke_provider_sessions(
-            &state.db, updated.id,
-        )
-        .await?;
+        crate::api::unified_auth::revoke_provider_sessions(&txn, updated.id)
+            .await?;
     }
+    txn.commit().await?;
 
     tracing::info!(
         provider_id = %updated.id,
@@ -362,7 +394,6 @@ async fn update(
     Ok(Json(to_view(&state, &updated).await?))
 }
 
-/// `DELETE /api/v1/oidc/providers/{provider_id}`
 async fn destroy(
     State(state): State<AppState>,
     admin: AdminUser,
@@ -375,9 +406,15 @@ async fn destroy(
                 .to_string(),
         ));
     }
-    let row = load(&state, id).await?;
+    let txn = state.db.begin().await?;
+    crate::api::unified_auth::lock_unified_auth_settings(&txn).await?;
+    let row = oidc_provider::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("provider not found".to_string()))?;
 
-    if crate::api::unified_auth::provider_is_referenced(&state.db, id).await? {
+    if crate::api::unified_auth::provider_is_referenced(&txn, id).await? {
         return Err(ApiError::Conflict(
             "the unified auth portal still selects this provider as its external IdP; clear or change that selection first"
                 .to_string(),
@@ -387,7 +424,7 @@ async fn destroy(
     // Refuse while sites still point here. The foreign key is `SET NULL`, so
     // the delete would succeed and leave each site silently unconfigured —
     // a state only someone who went looking would notice.
-    let sites = referencing_sites(&state, id).await?;
+    let sites = referencing_sites_in(&txn, id).await?;
     if !sites.is_empty() {
         return Err(ApiError::Conflict(format!(
             "{} site(s) still use this provider; point them elsewhere first",
@@ -396,9 +433,8 @@ async fn destroy(
     }
 
     let name = row.name.clone();
-    oidc_provider::Entity::delete_by_id(id)
-        .exec(&state.db)
-        .await?;
+    oidc_provider::Entity::delete_by_id(id).exec(&txn).await?;
+    txn.commit().await?;
     tracing::info!(
         provider_id = %id,
         provider = %name,
@@ -413,10 +449,17 @@ async fn referencing_sites(
     state: &AppState,
     provider_id: Uuid,
 ) -> Result<Vec<Uuid>, ApiError> {
+    referencing_sites_in(&state.db, provider_id).await
+}
+
+async fn referencing_sites_in<C: ConnectionTrait>(
+    db: &C,
+    provider_id: Uuid,
+) -> Result<Vec<Uuid>, ApiError> {
     let rows = site_oidc::Entity::find()
         .filter(site_oidc::Column::ProviderId.eq(provider_id))
         .order_by_asc(site_oidc::Column::SiteId)
-        .all(&state.db)
+        .all(db)
         .await?;
     Ok(rows.into_iter().map(|row| row.site_id).collect())
 }
@@ -471,7 +514,7 @@ fn validate_name(name: &str) -> Result<String, ApiError> {
 /// The slash is stripped rather than rejected: the discovery URL is built by
 /// appending `/.well-known/openid-configuration`, and the plugin strips it
 /// too, so accepting both spellings here keeps one form in the database.
-fn validate_issuer(issuer: &str) -> Result<String, ApiError> {
+fn validate_issuer_syntax(issuer: &str) -> Result<String, ApiError> {
     let issuer = issuer.trim();
     if issuer.is_empty() || issuer.len() > MAX_ISSUER_LEN {
         return Err(ApiError::BadRequest(format!(
@@ -488,7 +531,42 @@ fn validate_issuer(issuer: &str) -> Result<String, ApiError> {
             "issuer must be an absolute http(s) URL".to_string(),
         ));
     }
+    if parsed.host_str().is_none() {
+        return Err(ApiError::BadRequest(
+            "issuer must include a host".to_string(),
+        ));
+    }
     Ok(issuer.trim_end_matches('/').to_string())
+}
+
+fn validate_issuer_network_policy(
+    issuer: &str,
+    allow_private_network: bool,
+) -> Result<(), ApiError> {
+    let parsed: reqwest::Url = issuer.parse().map_err(|_| {
+        ApiError::BadRequest(
+            "issuer must be an absolute http(s) URL".to_string(),
+        )
+    })?;
+    let host = parsed.host_str().ok_or_else(|| {
+        ApiError::BadRequest("issuer must include a host".to_string())
+    })?;
+    crate::net_policy::validate_host_literal(
+        host,
+        allow_private_network,
+        "issuer",
+    )
+    .map_err(ApiError::BadRequest)?;
+    Ok(())
+}
+
+fn validate_issuer(
+    issuer: &str,
+    allow_private_network: bool,
+) -> Result<String, ApiError> {
+    let normalized = validate_issuer_syntax(issuer)?;
+    validate_issuer_network_policy(&normalized, allow_private_network)?;
+    Ok(normalized)
 }
 
 fn validate_client_id(client_id: &str) -> Result<String, ApiError> {
@@ -550,15 +628,45 @@ mod tests {
     fn issuers_must_be_absolute_http_urls_without_a_trailing_slash() {
         assert_eq!(
             "https://idp.test/realms/main",
-            validate_issuer("https://idp.test/realms/main/").unwrap()
+            validate_issuer("https://idp.test/realms/main/", false).unwrap()
         );
         assert_eq!(
             "https://idp.test",
-            validate_issuer("https://idp.test").unwrap()
+            validate_issuer("https://idp.test", false).unwrap()
         );
-        assert!(validate_issuer("idp.test").is_err());
-        assert!(validate_issuer("ftp://idp.test").is_err());
-        assert!(validate_issuer("").is_err());
+        assert!(validate_issuer("idp.test", false).is_err());
+        assert!(validate_issuer("ftp://idp.test", false).is_err());
+        assert!(validate_issuer("", false).is_err());
+    }
+
+    #[test]
+    fn issuer_syntax_and_network_policy_are_separate() {
+        assert!(validate_issuer_syntax("https://192.168.1.10").is_ok());
+        assert!(
+            validate_issuer_network_policy("https://192.168.1.10", false)
+                .is_err()
+        );
+        assert!(validate_issuer_network_policy("https://192.168.1.10", true)
+            .is_ok());
+        assert!(validate_issuer_syntax("not-a-url").is_err());
+    }
+
+    #[test]
+    fn issuer_private_literals_require_private_network_opt_in() {
+        for private in [
+            "https://127.0.0.1",
+            "https://10.0.0.5",
+            "https://192.168.1.1",
+        ] {
+            assert!(
+                validate_issuer(private, false).is_err(),
+                "expected private issuer rejection: {private}"
+            );
+            assert!(validate_issuer(private, true).is_ok());
+        }
+        assert!(validate_issuer("https://169.254.169.254", true).is_err());
+        assert!(validate_issuer("https://[fd20:ce::254]", true).is_err());
+        assert!(validate_issuer("https://100.100.100.200", true).is_err());
     }
 
     #[test]

@@ -2341,6 +2341,8 @@
       "oidcProviderSecretStored": "シークレット保存済み — 空欄なら保持、入力すれば置き換えます。",
       "oidcProviderScopes": "追加スコープ",
       "oidcProviderScopesHint": "'openid' 以外のスコープを空白区切りで。通常は 'email profile'。",
+      "oidcProviderAllowPrivate": "統合認証ポータルから内部 IdP へのアクセスを許可",
+      "oidcProviderAllowPrivateHint": "統合認証ポータルがこのプロバイダーを外部 IdP として使う場合（コントロールプレーン）にのみ適用され、サイトの OIDC データプレーンはこの設定を参照しません。内部 IdP に必要。特殊用途アドレスとクラウド metadata は常に拒否します。",
       "oidcProviderEnabled": "サイトで利用可能",
       "oidcProviderEnabledHint": "無効なプロバイダーは選択できず、使用中のサイトも認証を停止します。",
       "oidcProviderDisabled": "無効",

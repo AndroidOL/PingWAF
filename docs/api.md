@@ -4820,6 +4820,7 @@ can show what a delete or a disable would affect before it is attempted.
 **Response (200):**
 ```json
 [ { "id": "uuid", "name": "keycloak", "enabled": true,
+    "allow_private_network": false,
     "issuer": "https://idp.example.com/realms/main",
     "client_id": "pingap", "client_secret": "***",
     "scopes": ["openid", "email", "profile"],
@@ -4836,7 +4837,11 @@ and the stored value is never echoed. `managed: true` marks the generated
 settings, cannot be edited or deleted through this API, and its display name
 is reserved. A provider selected as the unified-auth portal's external IdP
 cannot be disabled while the portal actively uses it and cannot be deleted
-until that selection is cleared (both answer `409 conflict`).
+until that selection is cleared (both answer `409 conflict`). `allow_private_network`
+is an opt-in for the legacy unified-auth portal's control-plane connection to
+this provider when it is selected as the portal's external IdP; site OIDC
+data-plane gateway configuration does not read this field, and
+`console_oidc_providers` has its own separate switch.
 
 ### POST /oidc/providers
 
@@ -4848,13 +4853,45 @@ discovery URL is built by appending `/.well-known/openid-configuration`);
 `client_id` is 1–255 characters; `client_secret` is optional, at most 1024
 characters; `scopes` (optional) are deduplicated with `openid` forced first,
 at most 32 entries of at most 128 characters without whitespace. `enabled`
-defaults to `true`.
+defaults to `true`. `allow_private_network` defaults to `false`; when migration
+`000133` first adds the column, existing non-managed providers are backfilled
+with `true` so upgrades keep their previously unconditional private-network
+access explicit, while the built-in managed provider stays `false` and re-running
+the migration while the column exists never overwrites a later opt-out.
+Migration `000133` `down` is destructive: it drops the column and discards
+opt-outs, so a subsequent `up` re-backfills non-managed rows to `true` and
+down/up rollback does not preserve `false` values. Old configuration snapshots
+that omit the column restore with `true` for new rows (or keep the live row's
+value). Private-network access is applied consistently to discovery, token
+exchange and JWKS on the legacy portal external OIDC path; it does not alter
+site OIDC data-plane clients. Known link-local, cloud metadata and IANA
+special-purpose ranges (including `0.0.0.0/8`, `192.0.0.0/24`, TEST-NET ranges,
+`198.18.0.0/15`, `240.0.0.0/4`, IPv6 `100::/64`, `100:0:0:1::/64`,
+`2001::/23` IETF Protocol Assignments, `2001:db8::/32`, `3fff::/20`,
+`2002::/16` 6to4, `2620:4f:8000::/48`, `5f00::/16` SRv6 SIDs, `fec0::/10`
+site-local, multicast and link-local) stay blocked even when it is enabled.
+This list tracks known IANA special-purpose assignments at this revision rather
+than promising permanent exhaustiveness for future registrations. Loopback and
+IPv6 ULA remain opt-in private ranges. NAT64 addresses (`64:ff9b::/96` and
+`64:ff9b:1::/48`) are decoded using RFC 6052 placement and the embedded IPv4
+address is checked with the same policy (metadata stays blocked, private IPv4
+requires opt-in, malformed embeddings fail closed). `issuer` address literals
+require `allow_private_network` when private, and the shared OIDC client
+validates the configured issuer plus every discovery endpoint (authorization,
+token, JWKS) with the same policy before connecting, in addition to the
+connection-time DNS resolver validation and IP pinning. For the legacy portal
+external OIDC path (`loopback_only_http = true`), HTTP endpoints remain
+loopback-only even when the issuer is loopback HTTP (`allow_insecure_http`);
+Console OIDC and the auth-center OIDC plugin keep their explicit
+`allow_insecure_http` behavior for non-loopback hosts while still enforcing the
+private-network and special-address policy.
 
 **Request:**
 ```json
 {
   "name": "keycloak",
   "enabled": true,
+  "allow_private_network": false,
   "issuer": "https://idp.example.com/realms/main/",
   "client_id": "pingap",
   "client_secret": "s3cret",
@@ -4875,8 +4912,9 @@ Update a provider; every field is optional and an omitted field keeps its
 value. `client_secret` follows the mask round-trip: omitted or `null` keeps
 the stored secret, sending the `***` mask keeps it too (rejected with `400`
 when nothing is stored — there is no old value to keep), any other value
-replaces it and `""` clears it. `scopes`, when present, replaces the whole
-list (same normalisation as create).
+replaces it and `""` clears it. `allow_private_network` toggles private-network
+access when present and otherwise keeps its value. `scopes`, when present,
+replaces the whole list (same normalisation as create).
 
 Sites that reference the provider are re-pushed their configuration
 immediately, so the data plane enforces the new settings without waiting for
@@ -5011,8 +5049,11 @@ The single external OIDC redirect URI (`<portal-origin>/login/oidc/callback`).
 Query `code` and `state` (or provider `error`). Verifies the state cookie
 matches the stored state and portal origin, consumes the state atomically,
 exchanges the code, validates the ID token (issuer, audience, nonce, `iat`,
-`azp`) and creates the portal session. Always clears the state cookie on both
-success and failure.
+`azp`) and creates the portal session. ID token verification requires an exact
+`kid` match when the token carries one, rejects JWKs whose `use`/`key_ops`/`alg`
+are not usable for signature verification, and only accepts a `kid`-less token
+when the JWKS has exactly one usable signing key. Always clears the state cookie
+on both success and failure.
 
 **Response:** `303` redirect to the saved `next` with the portal session cookie;
 `400` for missing/mismatched/expired/replayed state; `403` for invalid ID token
@@ -5935,7 +5976,8 @@ canonical console origin; the callback URL is
 `{origin}/api/v1/auth/oidc/{provider_id}/callback`. Console OIDC provider
 issuers default to HTTPS and reject private/link-local hosts unless
 `allow_private_network` is explicitly enabled; `allow_insecure_http` is a
-development-only switch.
+development-only switch that permits non-loopback HTTP endpoints when enabled
+(subject to the private-network and special-address policy).
 
 ### GET /settings/proxy
 
@@ -7325,7 +7367,17 @@ resolved address at connection time and pin the connection to it, so DNS
 rebinding cannot bypass the network policy. Even when `allow_private_network` is
 enabled, cloud metadata endpoints (including `169.254.169.254`,
 `100.100.100.200`, `192.0.0.192`, `fd00:ec2::254`, `fd20:ce::254` and their
-IPv4-mapped forms) are always rejected.
+IPv4-mapped forms) and known IANA special-purpose ranges (`0.0.0.0/8`,
+`192.0.0.0/24`, `192.0.2.0/24`, `198.18.0.0/15`, `198.51.100.0/24`,
+`203.0.113.0/24`, `240.0.0.0/4`, IPv6 `100::/64`, `100:0:0:1::/64`,
+`2001::/23` IETF Protocol Assignments, `2001:db8::/32`, `3fff::/20`,
+`2002::/16` 6to4, `2620:4f:8000::/48`, `5f00::/16` SRv6 SIDs, `fec0::/10`
+site-local, multicast and link-local) are rejected; the list reflects known
+registry entries at this revision and future assignments may require updating.
+RFC 1918, loopback, CGNAT and IPv6 ULA remain opt-in private ranges. NAT64
+addresses (`64:ff9b::/96` and `64:ff9b:1::/48`) are decoded per RFC 6052 and
+checked as their embedded IPv4 address (metadata remains blocked, private IPv4
+needs opt-in, invalid embeddings fail closed).
 
 The authentication-center tables (`auth_center_settings`, `auth_providers`,
 `auth_provider_bindings`, `auth_binding_secrets`, `auth_center_flows`,
@@ -7428,8 +7480,10 @@ Create a provider. Requires `name` (trimmed, 1-128 characters, unique; the
 reserved unified-auth name is rejected), `kind` (currently `oidc`) and `config`
 validated by the plugin. OIDC config accepts `issuer` (required, https unless
 explicitly allowed), `allow_private_network` (default false) and
-`allow_insecure_http` (default false; requires private-network opt-in); private
-or link-local targets are rejected unless explicitly allowed.
+`allow_insecure_http` (default false; requires private-network opt-in; permits
+non-loopback HTTP endpoints when enabled, subject to the private-network and
+special-address policy); private or link-local targets are rejected unless
+explicitly allowed.
 
 ### GET /auth-center/providers/{provider_id}
 

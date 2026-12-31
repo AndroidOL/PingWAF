@@ -3158,6 +3158,12 @@ export interface OidcProvider {
   name: string
   /** A disabled provider cannot be selected by a site. */
   enabled: boolean
+  /**
+   * Explicit opt-in for the legacy unified-auth portal to reach a
+   * private-network external IdP. Site OIDC data-plane clients do not read
+   * this field.
+   */
+  allow_private_network: boolean
   /** Absolute http(s) URL, no trailing slash. */
   issuer: string
   client_id: string
@@ -3175,6 +3181,7 @@ export interface OidcProvider {
 export interface CreateOidcProviderRequest {
   name: string
   enabled?: boolean
+  allow_private_network?: boolean
   issuer: string
   client_id: string
   client_secret?: string

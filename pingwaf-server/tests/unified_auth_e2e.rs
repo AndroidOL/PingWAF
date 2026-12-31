@@ -31,10 +31,12 @@ use pingwaf_server::config::ServerConfig;
 use pingwaf_server::config_history::{self, VersionScope};
 use pingwaf_server::grpc::AgentRegistry;
 use pingwaf_server::migration::Migrator;
-use pingwaf_server::models::{instance_setting, user};
+use pingwaf_server::models::{
+    config_version, instance_setting, oidc_provider, user,
+};
 use sea_orm::{
     ActiveModelTrait, ConnectionTrait, Database, DatabaseConnection,
-    EntityTrait, Set,
+    EntityTrait, Set, TransactionTrait,
 };
 use sea_orm_migration::MigratorTrait;
 use serde::Deserialize;
@@ -153,6 +155,39 @@ async fn admin_call(
         None => axum::body::Body::empty(),
     };
     call(app, method, &format!("/api/v1{path}"), headers, body).await
+}
+
+async fn concurrent_admin_call(
+    db: &DatabaseConnection,
+    app: &Router,
+    token: &str,
+    lock_sql: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> TestResp {
+    let tx = db.begin().await.unwrap();
+    tx.execute_unprepared(lock_sql).await.unwrap();
+    let app = app.clone();
+    let token = token.to_string();
+    let path = path.to_string();
+    let mut handle = tokio::spawn(async move {
+        admin_call(&app, &token, method, &path, body).await
+    });
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            &mut handle
+        )
+        .await
+        .is_err(),
+        "provider update must wait for the locked row"
+    );
+    tx.commit().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 fn basic_auth(client_id: &str, secret: &str) -> String {
@@ -777,6 +812,7 @@ async fn unified_auth_end_to_end_and_negative_security_cases() {
         "/oidc/providers",
         Some(json!({
             "name": format!("E2E Stub {short}"),
+            "allow_private_network": true,
             "issuer": stub1,
             "client_id": "ext-client",
             "client_secret": "ext-secret",
@@ -792,6 +828,84 @@ async fn unified_auth_end_to_end_and_negative_security_cases() {
     );
     let provider_id: Uuid =
         serde_json::from_value(provider_resp.json()["id"].clone()).unwrap();
+
+    // Private-network access must be an explicit opt-in for legacy providers.
+    let rejected_private = admin_call(
+        &api,
+        &admin_token,
+        Method::POST,
+        "/oidc/providers",
+        Some(json!({
+            "name": format!("E2E Rejected Private {short}"),
+            "issuer": stub1.clone(),
+            "client_id": "ext-client",
+            "client_secret": "ext-secret",
+            "scopes": ["openid"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::BAD_REQUEST,
+        rejected_private.status,
+        "private issuer without opt-in must be rejected: {}",
+        rejected_private.text()
+    );
+    // A private issuer can be kept while its private-network authorization is
+    // revoked through the update API.
+    let private_provider_resp = admin_call(
+        &api,
+        &admin_token,
+        Method::POST,
+        "/oidc/providers",
+        Some(json!({
+            "name": format!("E2E Private Revoke {short}"),
+            "allow_private_network": true,
+            "issuer": "https://192.168.1.10",
+            "client_id": "ext-client",
+            "client_secret": "ext-secret",
+            "scopes": ["openid"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        private_provider_resp.status,
+        "create private provider: {}",
+        private_provider_resp.text()
+    );
+    let private_provider_id: Uuid =
+        serde_json::from_value(private_provider_resp.json()["id"].clone())
+            .unwrap();
+    let revoked = admin_call(
+        &api,
+        &admin_token,
+        Method::PUT,
+        &format!("/oidc/providers/{private_provider_id}"),
+        Some(json!({"allow_private_network": false})),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        revoked.status,
+        "revoke private network: {}",
+        revoked.text()
+    );
+    assert_eq!(revoked.json()["allow_private_network"], json!(false));
+    let stored_private = oidc_provider::Entity::find_by_id(private_provider_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored_private.allow_private_network);
+    let delete_private = admin_call(
+        &api,
+        &admin_token,
+        Method::DELETE,
+        &format!("/oidc/providers/{private_provider_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, delete_private.status);
 
     let settings_resp = admin_call(
         &api,
@@ -1138,6 +1252,74 @@ async fn unified_auth_end_to_end_and_negative_security_cases() {
     assert_eq!(ext_claims["email"], json!("alice@example.com"));
     assert_eq!(ext_claims["groups"], json!(["team-a", "admins"]));
 
+    // Revoking private-network access must reject the loopback/private IdP on
+    // both the start and callback HTTP paths (an in-flight state included),
+    // without reaching the upstream endpoints; restoring the opt-in succeeds.
+    let start_before_revoke = external_start(&portal).await;
+    let callback_before_revoke =
+        stub_callback_url(&http, &start_before_revoke.authorize_url, None)
+            .await;
+    let revoke_private = admin_call(
+        &api,
+        &admin_token,
+        Method::PUT,
+        &format!("/oidc/providers/{provider_id}"),
+        Some(json!({"allow_private_network": false})),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        revoke_private.status,
+        "revoke private network: {}",
+        revoke_private.text()
+    );
+    assert_eq!(revoke_private.json()["allow_private_network"], json!(false));
+    let blocked_start = call(
+        &portal,
+        Method::GET,
+        "/login/oidc/start?next=/",
+        vec![],
+        axum::body::Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::BAD_GATEWAY,
+        blocked_start.status,
+        "start must reject a loopback IdP without private-network opt-in"
+    );
+    assert!(blocked_start.text().contains("OIDC discovery failed"));
+    let blocked_callback = portal_callback(
+        &portal,
+        &callback_before_revoke,
+        &start_before_revoke.state_cookie,
+    )
+    .await;
+    assert_eq!(
+        StatusCode::BAD_GATEWAY,
+        blocked_callback.status,
+        "callback must reject a loopback IdP without private-network opt-in"
+    );
+    assert!(blocked_callback.text().contains("OIDC discovery failed"));
+    let restore_private = admin_call(
+        &api,
+        &admin_token,
+        Method::PUT,
+        &format!("/oidc/providers/{provider_id}"),
+        Some(json!({"allow_private_network": true})),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        restore_private.status,
+        "restore private network: {}",
+        restore_private.text()
+    );
+    assert_eq!(restore_private.json()["allow_private_network"], json!(true));
+    let (restored_cb, restored_session, _) =
+        external_login(&http, &portal, None).await;
+    assert_eq!(StatusCode::SEE_OTHER, restored_cb.status);
+    assert!(!restored_session.is_empty());
+
     // Tampered / missing state cookie are rejected; valid state is consumed
     // once and the callback clears its state cookie on failure and replay.
     let start = external_start(&portal).await;
@@ -1341,6 +1523,303 @@ async fn unified_auth_end_to_end_and_negative_security_cases() {
     assert_eq!(stub2_claims["sub"], json!(stub2_sub));
     assert_ne!(stub2_sub, stub1_sub);
 
+    // Concurrent updates to another provider field must merge from the locked
+    // row and preserve a concurrent allow_private_network disable. Use a
+    // public-issuer provider so disabling private access does not itself fail
+    // issuer validation.
+    let race_provider_resp = admin_call(
+        &api,
+        &admin_token,
+        Method::POST,
+        "/oidc/providers",
+        Some(json!({
+            "name": format!("Concurrent {short}"),
+            "allow_private_network": true,
+            "issuer": "https://idp.example.com",
+            "client_id": "race-client",
+            "scopes": ["openid"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        race_provider_resp.status,
+        "create race provider: {}",
+        race_provider_resp.text()
+    );
+    let race_provider_id: Uuid =
+        serde_json::from_value(race_provider_resp.json()["id"].clone())
+            .unwrap();
+    let concurrent_update = concurrent_admin_call(
+        &db,
+        &api,
+        &admin_token,
+        &format!(
+            "UPDATE oidc_providers SET allow_private_network = false WHERE id = '{}'",
+            race_provider_id
+        ),
+        Method::PUT,
+        &format!("/oidc/providers/{race_provider_id}"),
+        Some(json!({"client_id": "race-client-concurrent"})),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        concurrent_update.status,
+        "concurrent provider update failed: {}",
+        concurrent_update.text()
+    );
+    let concurrent_provider = concurrent_update.json();
+    assert_eq!(
+        concurrent_provider["allow_private_network"],
+        json!(false),
+        "provider update must preserve concurrent private-network disable"
+    );
+    assert_eq!(
+        concurrent_provider["client_id"],
+        json!("race-client-concurrent")
+    );
+    let stored_provider = oidc_provider::Entity::find_by_id(race_provider_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored_provider.allow_private_network);
+    let delete_race_provider = admin_call(
+        &api,
+        &admin_token,
+        Method::DELETE,
+        &format!("/oidc/providers/{race_provider_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, delete_race_provider.status);
+
+    // Portal settings and provider disable/delete share a settings-row lock so
+    // neither side can validate stale state across a concurrent change.
+    let candidate_resp = admin_call(
+        &api,
+        &admin_token,
+        Method::POST,
+        "/oidc/providers",
+        Some(json!({
+            "name": format!("Portal Race {short}"),
+            "issuer": "https://idp.example.com",
+            "client_id": "portal-race-client",
+            "scopes": ["openid"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        candidate_resp.status,
+        "create portal race provider: {}",
+        candidate_resp.text()
+    );
+    let candidate_id: Uuid =
+        serde_json::from_value(candidate_resp.json()["id"].clone()).unwrap();
+
+    // Selecting a provider while a concurrent transaction disables it must
+    // wait, re-read the locked row and reject the disabled provider.
+    let disable_tx = db.begin().await.unwrap();
+    disable_tx
+        .execute_unprepared(&format!(
+            "UPDATE oidc_providers SET enabled = false WHERE id = '{}'",
+            candidate_id
+        ))
+        .await
+        .unwrap();
+    let app_for_select = api.clone();
+    let token_for_select = admin_token.clone();
+    let mut select_handle = tokio::spawn(async move {
+        admin_call(
+            &app_for_select,
+            &token_for_select,
+            Method::PUT,
+            "/unified-auth",
+            Some(json!({"provider_id": candidate_id})),
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            &mut select_handle
+        )
+        .await
+        .is_err(),
+        "settings update must wait for the provider row lock"
+    );
+    disable_tx.commit().await.unwrap();
+    let select_resp =
+        tokio::time::timeout(std::time::Duration::from_secs(5), select_handle)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        StatusCode::BAD_REQUEST,
+        select_resp.status,
+        "selecting a concurrently disabled provider must fail: {}",
+        select_resp.text()
+    );
+    let current_settings = instance_setting::Entity::find_by_id("unified_auth")
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let current_settings: Value =
+        serde_json::from_str(&current_settings.value).unwrap();
+    assert_eq!(current_settings["provider_id"], json!(provider_id));
+
+    let enable_candidate = admin_call(
+        &api,
+        &admin_token,
+        Method::PUT,
+        &format!("/oidc/providers/{candidate_id}"),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(StatusCode::OK, enable_candidate.status);
+
+    // A provider update that would disable the provider must wait for the
+    // settings transaction and then see that the portal now references it.
+    let tx = db.begin().await.unwrap();
+    let row = instance_setting::Entity::find_by_id("unified_auth")
+        .one(&tx)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut value: Value = serde_json::from_str(&row.value).unwrap();
+    value["provider_id"] = json!(candidate_id);
+    let mut active: instance_setting::ActiveModel = row.into();
+    active.value = Set(value.to_string());
+    active.update(&tx).await.unwrap();
+    let app_for_disable = api.clone();
+    let token_for_disable = admin_token.clone();
+    let mut disable_handle = tokio::spawn(async move {
+        admin_call(
+            &app_for_disable,
+            &token_for_disable,
+            Method::PUT,
+            &format!("/oidc/providers/{candidate_id}"),
+            Some(json!({"enabled": false})),
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            &mut disable_handle
+        )
+        .await
+        .is_err(),
+        "provider disable must wait for the settings row lock"
+    );
+    tx.commit().await.unwrap();
+    let disable_resp =
+        tokio::time::timeout(std::time::Duration::from_secs(5), disable_handle)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        StatusCode::CONFLICT,
+        disable_resp.status,
+        "disabling a provider selected concurrently must conflict: {}",
+        disable_resp.text()
+    );
+    let still_enabled = oidc_provider::Entity::find_by_id(candidate_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(still_enabled.enabled);
+
+    let restore_provider = admin_call(
+        &api,
+        &admin_token,
+        Method::PUT,
+        "/unified-auth",
+        Some(json!({"provider_id": provider_id})),
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        restore_provider.status,
+        "restore portal provider: {}",
+        restore_provider.text()
+    );
+
+    // The same lock makes delete wait for a concurrent portal selection and
+    // return a conflict instead of deleting the newly referenced provider.
+    let tx = db.begin().await.unwrap();
+    let row = instance_setting::Entity::find_by_id("unified_auth")
+        .one(&tx)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut value: Value = serde_json::from_str(&row.value).unwrap();
+    value["provider_id"] = json!(candidate_id);
+    let mut active: instance_setting::ActiveModel = row.into();
+    active.value = Set(value.to_string());
+    active.update(&tx).await.unwrap();
+    let app_for_delete = api.clone();
+    let token_for_delete = admin_token.clone();
+    let mut delete_handle = tokio::spawn(async move {
+        admin_call(
+            &app_for_delete,
+            &token_for_delete,
+            Method::DELETE,
+            &format!("/oidc/providers/{candidate_id}"),
+            None,
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            &mut delete_handle
+        )
+        .await
+        .is_err(),
+        "provider delete must wait for the settings row lock"
+    );
+    tx.commit().await.unwrap();
+    let delete_resp =
+        tokio::time::timeout(std::time::Duration::from_secs(5), delete_handle)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        StatusCode::CONFLICT,
+        delete_resp.status,
+        "deleting a provider selected concurrently must conflict: {}",
+        delete_resp.text()
+    );
+    assert!(oidc_provider::Entity::find_by_id(candidate_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .is_some());
+
+    let restore_provider = admin_call(
+        &api,
+        &admin_token,
+        Method::PUT,
+        "/unified-auth",
+        Some(json!({"provider_id": provider_id})),
+    )
+    .await;
+    assert_eq!(StatusCode::OK, restore_provider.status);
+    let cleanup_candidate = admin_call(
+        &api,
+        &admin_token,
+        Method::DELETE,
+        &format!("/oidc/providers/{candidate_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, cleanup_candidate.status);
+
     // Auth-mode changes revoke sessions and switching back does not revive
     // them. External session -> local mode.
     let to_local = admin_call(
@@ -1525,6 +2004,76 @@ async fn unified_auth_end_to_end_and_negative_security_cases() {
         portal_listening(portal_addr).await,
         "enabled restored settings should start the portal listener"
     );
+
+    // Full deployment restore of a schema-2 snapshot predating migration
+    // 000133: provider rows omit allow_private_network. Existing providers
+    // retain their live value, while a provider absent from live state is
+    // restored with the compatibility opt-in (true).
+    let mut legacy_snapshot =
+        config_history::capture_deployment_snapshot(&db, true)
+            .await
+            .unwrap();
+    let legacy_provider_id = Uuid::new_v4();
+    let legacy_provider_name = format!("Legacy Snapshot {short}");
+    let provider_rows = legacy_snapshot["tables"]["oidc_providers"]
+        .as_array_mut()
+        .expect("captured oidc_providers rows");
+    for provider in provider_rows.iter_mut() {
+        provider
+            .as_object_mut()
+            .expect("provider row object")
+            .remove("allow_private_network");
+    }
+    let now = Utc::now();
+    provider_rows.push(json!({
+        "id": legacy_provider_id,
+        "name": legacy_provider_name,
+        "enabled": true,
+        "issuer": "https://legacy-idp.example.com",
+        "client_id": "legacy-client",
+        "client_secret": "",
+        "scopes": ["openid"],
+        "created_at": now,
+        "updated_at": now
+    }));
+    let legacy_version = config_version::ActiveModel {
+        id: Default::default(),
+        site_id: Set(None),
+        scope: Set("deployment".to_string()),
+        config_hash: Set(format!("legacy-schema2-{short}")),
+        source: Set("api".to_string()),
+        actor: Set(Some("test".to_string())),
+        summary: Set(None),
+        snapshot: Set(legacy_snapshot),
+        created_at: Set(now),
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let legacy_restore = admin_call(
+        &api,
+        &admin_token,
+        Method::POST,
+        &format!("/config-versions/{}/rollback", legacy_version.id),
+        None,
+    )
+    .await;
+    assert_eq!(
+        StatusCode::OK,
+        legacy_restore.status,
+        "legacy schema-2 deployment restore failed: {}",
+        legacy_restore.text()
+    );
+    let restored_legacy = oidc_provider::Entity::find_by_id(legacy_provider_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .expect("legacy provider restored");
+    assert!(
+        restored_legacy.allow_private_network,
+        "old schema-2 provider snapshot must restore private-network opt-in"
+    );
+    assert_eq!(restored_legacy.name, legacy_provider_name);
 
     stub1_handle.abort();
     stub2_handle.abort();

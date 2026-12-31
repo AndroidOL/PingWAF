@@ -36,6 +36,11 @@ pub struct OidcClientConfig {
     pub client_id: String,
     pub client_secret: String,
     pub allow_insecure_http: bool,
+    /// When true, plain HTTP endpoints are accepted only on loopback hosts even
+    /// if `allow_insecure_http` is enabled. Used by the legacy unified-auth
+    /// portal; Console and auth-center keep their explicit insecure-HTTP
+    /// escape hatch for non-loopback hosts.
+    pub loopback_only_http: bool,
     /// Allows DNS answers in private/loopback ranges while still rejecting
     /// link-local/metadata and special addresses at connection time.
     pub allow_private_network: bool,
@@ -48,6 +53,7 @@ impl std::fmt::Debug for OidcClientConfig {
             .field("client_id", &self.client_id)
             .field("client_secret", &"<redacted>")
             .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("loopback_only_http", &self.loopback_only_http)
             .field("allow_private_network", &self.allow_private_network)
             .finish()
     }
@@ -60,6 +66,7 @@ impl From<&console_oidc_provider::Model> for OidcClientConfig {
             client_id: provider.client_id.clone(),
             client_secret: provider.client_secret.clone(),
             allow_insecure_http: provider.allow_insecure_http,
+            loopback_only_http: false,
             allow_private_network: provider.allow_private_network,
         }
     }
@@ -110,13 +117,29 @@ fn endpoint_ok(
     raw: &str,
     allow_insecure: bool,
     allow_private: bool,
+    loopback_only_http: bool,
     label: &str,
 ) -> Result<Url, OidcError> {
     let url = Url::parse(raw)
         .map_err(|_| OidcError(format!("OIDC {label} is not a valid URL")))?;
-    if url.scheme() != "https" && !(allow_insecure && url.scheme() == "http") {
+    if url.scheme() == "http" {
+        if !allow_insecure {
+            return Err(OidcError(format!(
+                "OIDC {label} must use HTTPS (HTTP requires allow_insecure_http)"
+            )));
+        }
+        if loopback_only_http
+            && !url
+                .host_str()
+                .is_some_and(crate::auth_center::settings::is_loopback_host)
+        {
+            return Err(OidcError(format!(
+                "OIDC {label} must use loopback HTTP when loopback-only HTTP is enforced"
+            )));
+        }
+    } else if url.scheme() != "https" {
         return Err(OidcError(format!(
-            "OIDC {label} must use HTTPS (HTTP is only allowed when explicitly enabled)"
+            "OIDC {label} must use HTTPS (HTTP requires allow_insecure_http)"
         )));
     }
     if !url.username().is_empty() || url.password().is_some() {
@@ -140,18 +163,21 @@ pub(crate) fn validate_discovery_endpoints(
         &discovery.authorization_endpoint,
         config.allow_insecure_http,
         config.allow_private_network,
+        config.loopback_only_http,
         "authorization_endpoint",
     )?;
     endpoint_ok(
         &discovery.token_endpoint,
         config.allow_insecure_http,
         config.allow_private_network,
+        config.loopback_only_http,
         "token_endpoint",
     )?;
     endpoint_ok(
         &discovery.jwks_uri,
         config.allow_insecure_http,
         config.allow_private_network,
+        config.loopback_only_http,
         "jwks_uri",
     )?;
     Ok(())
@@ -172,6 +198,7 @@ pub async fn discover_config(
         issuer,
         config.allow_insecure_http,
         config.allow_private_network,
+        config.loopback_only_http,
         "issuer",
     )?;
     let url = format!("{issuer}/.well-known/openid-configuration");
@@ -237,6 +264,7 @@ pub async fn exchange_code_config(
         &discovery.token_endpoint,
         config.allow_insecure_http,
         config.allow_private_network,
+        config.loopback_only_http,
         "token_endpoint",
     )?;
     let http = client(config.allow_private_network)?;
@@ -282,6 +310,7 @@ pub async fn jwks(
         discovery,
         provider.allow_private_network,
         provider.allow_insecure_http,
+        false,
     )
     .await
 }
@@ -290,11 +319,13 @@ pub async fn fetch_jwks(
     discovery: &Discovery,
     allow_private_network: bool,
     allow_insecure_http: bool,
+    loopback_only_http: bool,
 ) -> Result<JwkSet, OidcError> {
     let jwks_url = endpoint_ok(
         &discovery.jwks_uri,
         allow_insecure_http,
         allow_private_network,
+        loopback_only_http,
         "jwks_uri",
     )?;
     let response = client(allow_private_network)?
@@ -502,23 +533,61 @@ mod tests {
             "https://idp.example.com/token",
             false,
             false,
+            false,
             "token_endpoint"
         )
         .is_ok());
         assert!(endpoint_ok(
             "http://idp.example.com/token",
+            false,
             false,
             false,
             "token_endpoint"
         )
         .is_err());
+        // Console/auth-center callers keep the explicit insecure-HTTP escape
+        // hatch for non-loopback hosts.
         assert!(endpoint_ok(
             "http://idp.example.com/token",
             true,
             false,
+            false,
             "token_endpoint"
         )
         .is_ok());
+        // The legacy portal enforces loopback-only HTTP.
+        assert!(endpoint_ok(
+            "http://idp.example.com/token",
+            true,
+            false,
+            true,
+            "token_endpoint"
+        )
+        .is_err());
+        assert!(endpoint_ok(
+            "http://127.0.0.1:8080/token",
+            true,
+            true,
+            true,
+            "token_endpoint"
+        )
+        .is_ok());
+        assert!(endpoint_ok(
+            "http://[::1]:8080/token",
+            true,
+            true,
+            true,
+            "token_endpoint"
+        )
+        .is_ok());
+        assert!(endpoint_ok(
+            "http://10.0.0.5:8080/token",
+            true,
+            true,
+            true,
+            "token_endpoint"
+        )
+        .is_err());
     }
 
     #[test]
@@ -530,7 +599,8 @@ mod tests {
             "https://[fd00::1]/token",
         ] {
             assert!(
-                endpoint_ok(private, false, false, "token_endpoint").is_err(),
+                endpoint_ok(private, false, false, false, "token_endpoint")
+                    .is_err(),
                 "expected rejection: {private}"
             );
         }
@@ -538,6 +608,7 @@ mod tests {
             "https://127.0.0.1/token",
             false,
             true,
+            false,
             "token_endpoint"
         )
         .is_ok());
@@ -545,6 +616,7 @@ mod tests {
             "https://10.0.0.5/token",
             false,
             true,
+            false,
             "token_endpoint"
         )
         .is_ok());
@@ -552,6 +624,7 @@ mod tests {
             "https://192.168.1.1/token",
             false,
             true,
+            false,
             "token_endpoint"
         )
         .is_ok());
@@ -559,6 +632,7 @@ mod tests {
             "https://100.100.100.200/token",
             false,
             true,
+            false,
             "token_endpoint"
         )
         .is_err());
@@ -566,6 +640,7 @@ mod tests {
             "https://[fd20:ce::254]/token",
             false,
             true,
+            false,
             "token_endpoint"
         )
         .is_err());
@@ -573,9 +648,79 @@ mod tests {
             "https://user:pass@127.0.0.1/token",
             false,
             true,
+            false,
             "token_endpoint"
         )
         .is_err());
+    }
+
+    #[test]
+    fn discovery_endpoints_allow_http_only_for_loopback_hosts() {
+        let config = OidcClientConfig {
+            issuer: "http://127.0.0.1:18082".to_string(),
+            client_id: "client".to_string(),
+            client_secret: String::new(),
+            allow_insecure_http: true,
+            loopback_only_http: true,
+            allow_private_network: true,
+        };
+        let mut discovery = Discovery {
+            issuer: "http://127.0.0.1:18082".to_string(),
+            authorization_endpoint: "http://127.0.0.1:18082/authorize".into(),
+            token_endpoint: "http://127.0.0.1:18082/token".into(),
+            jwks_uri: "http://127.0.0.1:18082/jwks".into(),
+            end_session_endpoint: None,
+        };
+        assert!(validate_discovery_endpoints(&config, &discovery).is_ok());
+        for (label, remote) in [
+            (
+                "authorization_endpoint",
+                "http://attacker.example/authorize",
+            ),
+            ("token_endpoint", "http://attacker.example/token"),
+            ("jwks_uri", "http://attacker.example/jwks"),
+        ] {
+            let mut mutated = discovery.clone();
+            match label {
+                "authorization_endpoint" => {
+                    mutated.authorization_endpoint = remote.into()
+                },
+                "token_endpoint" => mutated.token_endpoint = remote.into(),
+                _ => mutated.jwks_uri = remote.into(),
+            }
+            assert!(
+                validate_discovery_endpoints(&config, &mutated).is_err(),
+                "{label} must reject remote HTTP even when issuer is loopback"
+            );
+        }
+        discovery.token_endpoint = "https://idp.example.com/token".into();
+        assert!(validate_discovery_endpoints(&config, &discovery).is_ok());
+    }
+
+    #[test]
+    fn non_portal_callers_may_use_explicit_insecure_http() {
+        let mut config = OidcClientConfig {
+            issuer: "http://idp.example.com:8080".to_string(),
+            client_id: "client".to_string(),
+            client_secret: String::new(),
+            allow_insecure_http: true,
+            loopback_only_http: false,
+            allow_private_network: true,
+        };
+        let discovery = Discovery {
+            issuer: "http://idp.example.com:8080".to_string(),
+            authorization_endpoint: "http://idp.example.com:8080/authorize"
+                .into(),
+            token_endpoint: "http://10.0.0.5:8080/token".into(),
+            jwks_uri: "http://idp.example.com:8080/jwks".into(),
+            end_session_endpoint: None,
+        };
+        assert!(validate_discovery_endpoints(&config, &discovery).is_ok());
+        config.allow_private_network = false;
+        assert!(validate_discovery_endpoints(&config, &discovery).is_err());
+        config.allow_private_network = true;
+        config.allow_insecure_http = false;
+        assert!(validate_discovery_endpoints(&config, &discovery).is_err());
     }
 
     #[test]
@@ -585,6 +730,7 @@ mod tests {
             client_id: "client".to_string(),
             client_secret: String::new(),
             allow_insecure_http: false,
+            loopback_only_http: false,
             allow_private_network: false,
         };
         let discovery = Discovery {
@@ -606,6 +752,7 @@ mod tests {
             client_id: "client".to_string(),
             client_secret: String::new(),
             allow_insecure_http: false,
+            loopback_only_http: false,
             allow_private_network: false,
         };
         let err = discover_config(&config).await.unwrap_err();
@@ -644,6 +791,25 @@ mod token_tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
+    }
+
+    #[test]
+    fn console_oidc_keeps_remote_http_when_explicitly_enabled() {
+        let mut provider = provider();
+        provider.issuer = "http://idp.example.com".into();
+        provider.allow_private_network = true;
+        provider.allow_insecure_http = true;
+        let config = OidcClientConfig::from(&provider);
+        assert!(!config.loopback_only_http);
+        assert!(config.allow_insecure_http);
+        let discovery = Discovery {
+            issuer: "http://idp.example.com".into(),
+            authorization_endpoint: "http://idp.example.com/authorize".into(),
+            token_endpoint: "http://idp.example.com/token".into(),
+            jwks_uri: "http://idp.example.com/jwks".into(),
+            end_session_endpoint: None,
+        };
+        validate_discovery_endpoints(&config, &discovery).unwrap();
     }
 
     fn jwks() -> JwkSet {

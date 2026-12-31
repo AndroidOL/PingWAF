@@ -14,7 +14,8 @@ use axum::{Json, Router};
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -34,7 +35,9 @@ use crate::auth_center::settings::{
 use crate::auth_center::{plugin_for, plugin_info, plugins, SECRET_MASK};
 use crate::models::{
     auth_binding_secret, auth_center_code, auth_center_flow,
-    auth_center_setting, auth_provider, auth_provider_binding, site,
+    auth_center_setting, auth_provider, auth_provider_binding,
+    console_auth_center_code, console_auth_center_identity,
+    console_auth_center_state, site,
 };
 
 const MAX_PROVIDER_NAME_LEN: usize = 128;
@@ -192,6 +195,7 @@ async fn update_settings(
     Json(payload): Json<UpdateSettingsRequest>,
 ) -> Result<Json<SettingsView>, ApiError> {
     let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
     let raw_existing = auth_center_setting::Entity::find_by_id(1)
         .lock_exclusive()
         .one(&txn)
@@ -299,6 +303,7 @@ async fn update_settings(
         auth_center_flow::Entity::delete_many().exec(&txn).await?;
         auth_center_code::Entity::delete_many().exec(&txn).await?;
     }
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     let listener_running = state.auth_center_runtime.is_running().await;
     Ok(Json(settings_view(&row, listener_running)))
@@ -540,6 +545,7 @@ async fn create_provider(
         .validate_provider_config(&payload.config)
         .map_err(ApiError::BadRequest)?;
     let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
     if auth_provider::Entity::find()
         .filter(auth_provider::Column::Name.eq(name.as_str()))
         .one(&txn)
@@ -564,6 +570,7 @@ async fn create_provider(
     .insert(&txn)
     .await
     .map_err(|err| map_provider_create_error(err, &name))?;
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     tracing::info!(
         provider_id = %row.id,
@@ -620,6 +627,7 @@ async fn update_provider(
 ) -> Result<Json<ProviderView>, ApiError> {
     let id = parse_uuid(&provider_id, "provider id")?;
     let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
     let row = auth_provider::Entity::find_by_id(id)
         .lock_exclusive()
         .one(&txn)
@@ -674,6 +682,7 @@ async fn update_provider(
         .map(|binding| binding.id)
         .collect();
     invalidate_flows_for_bindings(&txn, &affected).await?;
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     tracing::info!(
         provider_id = %updated.id,
@@ -696,6 +705,7 @@ async fn delete_provider(
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&provider_id, "provider id")?;
     let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
     let row = auth_provider::Entity::find_by_id(id)
         .lock_exclusive()
         .one(&txn)
@@ -715,6 +725,7 @@ async fn delete_provider(
         .exec(&txn)
         .await
         .map_err(map_provider_delete_error)?;
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     tracing::info!(
         provider_id = %id,
@@ -1075,6 +1086,7 @@ async fn create_binding(
     let now = Utc::now();
     let binding_id = Uuid::new_v4();
     let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
     let locked_provider = auth_provider::Entity::find_by_id(provider.id)
         .lock_exclusive()
         .one(&txn)
@@ -1133,6 +1145,7 @@ async fn create_binding(
     .await
     .map_err(|err| map_binding_create_error(err, &kind))?;
     replace_binding_secrets(&txn, binding_id, plugin, &merged_secrets).await?;
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     tracing::info!(
         binding_id = %binding_id,
@@ -1170,6 +1183,7 @@ async fn update_binding(
 ) -> Result<Json<BindingView>, ApiError> {
     let id = parse_uuid(&binding_id, "binding id")?;
     let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
     let preview = auth_provider_binding::Entity::find_by_id(id)
         .one(&txn)
         .await?
@@ -1221,6 +1235,7 @@ async fn update_binding(
         replace_binding_secrets(&txn, id, plugin, &merged_secrets).await?;
     }
     invalidate_flows_for_bindings(&txn, &[id]).await?;
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     tracing::info!(
         binding_id = %id,
@@ -1237,7 +1252,7 @@ async fn update_binding(
     )))
 }
 
-async fn delete_binding(
+pub(crate) async fn delete_binding(
     State(state): State<AppState>,
     admin: AdminUser,
     Path(binding_id): Path<String>,
@@ -1245,14 +1260,39 @@ async fn delete_binding(
     let id = parse_uuid(&binding_id, "binding id")?;
     let row = load_binding(&state, id).await?;
     let txn = state.db.begin().await?;
-    let _locked = auth_provider_binding::Entity::find_by_id(id)
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
+    let locked = auth_provider_binding::Entity::find_by_id(id)
         .lock_exclusive()
         .one(&txn)
         .await?;
+    if locked
+        .as_ref()
+        .is_some_and(|row| row.consumer_kind == "console")
+    {
+        let linked_identities = console_auth_center_identity::Entity::find()
+            .filter(console_auth_center_identity::Column::BindingId.eq(id))
+            .count(&txn)
+            .await?;
+        if linked_identities > 0 {
+            return Err(ApiError::Conflict(
+                "unlink every Auth Center console identity from this binding first"
+                    .into(),
+            ));
+        }
+        console_auth_center_state::Entity::delete_many()
+            .filter(console_auth_center_state::Column::BindingId.eq(id))
+            .exec(&txn)
+            .await?;
+        console_auth_center_code::Entity::delete_many()
+            .filter(console_auth_center_code::Column::BindingId.eq(id))
+            .exec(&txn)
+            .await?;
+    }
     invalidate_flows_for_bindings(&txn, &[id]).await?;
     auth_provider_binding::Entity::delete_by_id(id)
         .exec(&txn)
         .await?;
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
     tracing::info!(
         binding_id = %id,
@@ -1583,6 +1623,69 @@ mod tests {
                 downstream_state text NOT NULL DEFAULT '',
                 created_at timestamptz NOT NULL,
                 expires_at timestamptz NOT NULL
+            )",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE console_auth_settings (
+                id integer PRIMARY KEY,
+                password_enabled boolean NOT NULL DEFAULT true,
+                passkey_enabled boolean NOT NULL DEFAULT true,
+                oidc_enabled boolean NOT NULL DEFAULT false,
+                updated_at timestamptz NOT NULL
+            )",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO console_auth_settings
+             (id, password_enabled, passkey_enabled, oidc_enabled, updated_at)
+             VALUES (1, true, true, false, now())",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE console_auth_center_identities (
+                id uuid PRIMARY KEY,
+                user_id uuid NOT NULL,
+                binding_id uuid NOT NULL,
+                issuer text NOT NULL,
+                subject text NOT NULL,
+                email_at_link text,
+                created_at timestamptz NOT NULL,
+                last_login_at timestamptz
+            )",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE console_auth_center_states (
+                state_hash text PRIMARY KEY,
+                binding_id uuid NOT NULL,
+                nonce text NOT NULL,
+                pkce_verifier text NOT NULL,
+                redirect_after text NOT NULL,
+                link_user_id uuid,
+                initiator_admin_user_id uuid,
+                initiator_token_version bigint,
+                created_at timestamptz NOT NULL,
+                expires_at timestamptz NOT NULL
+            )",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE console_auth_center_codes (
+                code_hash text PRIMARY KEY,
+                user_id uuid NOT NULL,
+                binding_id uuid NOT NULL,
+                identity_id uuid NOT NULL,
+                token_version bigint NOT NULL,
+                redirect_after text NOT NULL,
+                created_at timestamptz NOT NULL,
+                expires_at timestamptz NOT NULL,
+                used_at timestamptz
             )",
         )
         .await

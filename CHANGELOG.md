@@ -23,6 +23,20 @@ verbatim for reference and attribution, and is not maintained here.
   page prefers a server-provided `redirect_after` with same-origin path
   validation while preserving the legacy `next` behavior.
 
+- **Console login through the unified authentication platform (P2B, opt-in).**
+  Setting `PINGWAF_CONSOLE_AUTH_CENTER_ENABLED=true` (default `false`) lets the
+  Console use the auth-center OIDC Provider facade for sign-in while preserving
+  the existing password, Passkey and legacy Console OIDC paths. Console still
+  owns local users, roles, permissions and JWT/refresh sessions: unknown
+  identities are rejected (no auto-provisioning or email merge), upstream
+  claims never change Console roles, and administrators explicitly link a
+  console account to an auth-center identity. A switch-off rollback is
+  available without deleting data or changing the legacy paths. Console
+  Auth Center login states are Console-owned tables (excluded from config
+  snapshots), encrypt their PKCE verifier at rest with `PINGWAF_SECRET_KEY`,
+  keep the post-login target server-side, limit per-browser active flows and
+  clean expired/consumed state while never removing identity mappings.
+
 - **OIDC cookie secret generator and validation.** The site OIDC panel can
   generate a random 64-character lowercase hexadecimal cookie secret
   (32 random bytes, 256 bits of entropy) and validates manual input against the
@@ -33,6 +47,17 @@ verbatim for reference and attribution, and is not maintained here.
   overlength values show an error instead of being silently saved truncated.
 
 ### Security
+
+- **Console Auth Center login hardening (P2B).** Auth Center console login uses
+  an independent per-flow state cookie (duplicate names fail closed, max 5
+  active flows per browser), loopback-only fixed token/JWKS requests with
+  public issuer validation, callback-time revalidation of the initiating
+  administrator's account/role/token version for identity linking, explicit
+  audit events for links/unlinks, and a shared PostgreSQL advisory transaction
+  lock guarding OIDC-only policy changes and any change that could remove the
+  last valid Console administrator authentication path (including breaking
+  glass). A UUID colliding between a legacy Console provider and an auth-center
+  binding is rejected.
 
 - **Trusted-proxy ranges covering every address are refused.** A site's
   reverse-proxy trust range of `0.0.0.0/0`, `::/0` (or the IPv4-mapped

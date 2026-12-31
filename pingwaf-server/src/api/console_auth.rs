@@ -531,11 +531,11 @@ fn validate_issuer(
     allow_private: bool,
     allow_insecure: bool,
 ) -> Result<String, ApiError> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.len() > MAX_ISSUER {
+    let issuer = raw.trim();
+    if issuer.is_empty() || issuer.len() > MAX_ISSUER {
         return Err(ApiError::BadRequest("an issuer URL is required".into()));
     }
-    let url = Url::parse(trimmed).map_err(|_| {
+    let url = Url::parse(issuer).map_err(|_| {
         ApiError::BadRequest("issuer is not a valid URL".into())
     })?;
     let scheme = url.scheme();
@@ -577,7 +577,7 @@ fn validate_issuer(
             "issuer must not point at a link-local/metadata address".into(),
         ));
     }
-    Ok(trimmed.to_string())
+    Ok(issuer.to_string())
 }
 
 fn validate_provider_name(raw: &str) -> Result<String, ApiError> {
@@ -1110,8 +1110,9 @@ mod tests {
             validate_issuer("http://idp.example.com", false, false).is_err()
         );
         assert!(validate_issuer("http://idp.example.com", true, true).is_ok());
-        assert!(
-            validate_issuer("https://idp.example.com/", false, false).is_ok()
+        assert_eq!(
+            validate_issuer("https://idp.example.com/", false, false).unwrap(),
+            "https://idp.example.com/"
         );
         assert!(validate_issuer(
             "https://user:pass@idp.example.com",

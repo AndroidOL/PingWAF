@@ -9,7 +9,6 @@ use chrono::{Duration, Utc};
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::api::error::ApiError;
@@ -115,15 +114,6 @@ pub(super) async fn external_oidc_start(
             );
         },
     };
-    let mut url = match url::Url::parse(&discovery.authorization_endpoint) {
-        Ok(url) => url,
-        Err(_) => {
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                "Invalid OIDC endpoint",
-            );
-        },
-    };
     let state_value = match random_token_or_error(32) {
         Ok(value) => value,
         Err(response) => return response,
@@ -132,15 +122,39 @@ pub(super) async fn external_oidc_start(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let verifier = match random_token_or_error(32) {
-        Ok(value) => value,
-        Err(response) => return response,
+    let scopes: Vec<String> = serde_json::from_value(provider.scopes.clone())
+        .unwrap_or_else(|_| {
+            vec![
+                "openid".to_string(),
+                "profile".to_string(),
+                "email".to_string(),
+            ]
+        });
+    let redirect_uri = format!("{}/login/oidc/callback", settings.issuer());
+    let authorization = match oidc::authorization_url(
+        &config,
+        &discovery,
+        &scopes,
+        &redirect_uri,
+        &state_value,
+        &nonce,
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(err) => {
+            tracing::warn!(error = %err, "unified auth external OIDC authorization URL failed");
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "OIDC authorization URL failed",
+            );
+        },
     };
     let now = Utc::now();
     let payload = ExternalOidcState {
         provider_id: provider.id,
         nonce: nonce.clone(),
-        verifier: verifier.clone(),
+        verifier: authorization.pkce_verifier,
         next: next.clone(),
     };
     let created_state = visitor_auth_state::ActiveModel {
@@ -161,29 +175,7 @@ pub(super) async fn external_oidc_start(
             "Login failed",
         );
     }
-    let scopes: Vec<String> = serde_json::from_value(provider.scopes.clone())
-        .unwrap_or_else(|_| {
-            vec![
-                "openid".to_string(),
-                "profile".to_string(),
-                "email".to_string(),
-            ]
-        });
-    let redirect_uri = format!("{}/login/oidc/callback", settings.issuer());
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    {
-        let mut pairs = url.query_pairs_mut();
-        pairs
-            .append_pair("response_type", "code")
-            .append_pair("client_id", &provider.client_id)
-            .append_pair("redirect_uri", &redirect_uri)
-            .append_pair("scope", &scopes.join(" "))
-            .append_pair("state", &state_value)
-            .append_pair("nonce", &nonce)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256");
-    }
-    let mut response = Redirect::to(url.as_str()).into_response();
+    let mut response = Redirect::to(authorization.url.as_str()).into_response();
     let cookie_name = external_state_cookie_name(&state_value, &settings);
     let cookie = external_state_cookie(
         &settings,
@@ -326,11 +318,12 @@ async fn external_oidc_callback_inner(
     let config = external_provider_client_config(&provider);
     let discovery = match oidc::discover_config(&config).await {
         Ok(discovery) => discovery,
-        Err(_) => {
+        Err(err) => {
+            tracing::warn!(error = %err, "unified auth OIDC discovery failed");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "OIDC discovery failed",
-            )
+            );
         },
     };
     let redirect_uri = format!("{}/login/oidc/callback", settings.issuer());
@@ -352,14 +345,7 @@ async fn external_oidc_callback_inner(
     let Some(id_token) = tokens.get("id_token").and_then(Value::as_str) else {
         return text_response(StatusCode::BAD_GATEWAY, "No ID token returned");
     };
-    let jwks = match oidc::fetch_jwks(
-        &discovery,
-        config.allow_private_network,
-        config.allow_insecure_http,
-        config.loopback_only_http,
-    )
-    .await
-    {
+    let jwks = match oidc::fetch_jwks(&config, &discovery).await {
         Ok(jwks) => jwks,
         Err(_) => {
             return text_response(StatusCode::BAD_GATEWAY, "JWKS fetch failed")
@@ -385,14 +371,11 @@ async fn external_oidc_callback_inner(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    if upstream_sub.is_empty() {
-        return text_response(
-            StatusCode::BAD_GATEWAY,
-            "ID token has no subject",
-        );
-    }
-    let provider_issuer = provider.issuer.trim_end_matches('/').to_string();
-    let issuer_key = URL_SAFE_NO_PAD.encode(provider_issuer.as_bytes());
+    // Keep trimming only for the subject key so existing identities stay
+    // stable when an operator adds or removes a trailing slash; issuer
+    // validation and session checks use the exact configured value.
+    let subject_issuer = provider.issuer.trim_end_matches('/').to_string();
+    let issuer_key = URL_SAFE_NO_PAD.encode(subject_issuer.as_bytes());
     let sub = format!("oidc:{}:{issuer_key}:{upstream_sub}", provider.id);
     let mut session_claims = claims_obj.clone();
     session_claims.insert("sub".to_string(), Value::String(sub.clone()));
@@ -411,7 +394,7 @@ async fn external_oidc_callback_inner(
         visitor_id: None,
         token_version: None,
         provider_id: Some(provider.id),
-        provider_issuer: Some(provider_issuer),
+        provider_issuer: Some(provider.issuer.clone()),
         sub: sub.clone(),
         email,
         name,

@@ -512,10 +512,9 @@ pub(super) async fn authorize(
                 )
             },
         };
-        let current_issuer = provider.issuer.trim_end_matches('/').to_string();
         if session.provider_id != Some(provider.id)
             || session.provider_issuer.as_deref()
-                != Some(current_issuer.as_str())
+                != Some(provider.issuer.as_str())
         {
             return text_response(StatusCode::UNAUTHORIZED, "Session expired");
         }

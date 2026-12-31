@@ -2,11 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
-
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use super::{
     AuthProviderPlugin, ExternalIdentity, LoginCallbackContext, LoginStart,
@@ -255,36 +251,29 @@ impl AuthProviderPlugin for OidcPlugin {
         let discovery = oidc::discover_config(&client)
             .await
             .map_err(|err| format!("OIDC discovery failed: {err}"))?;
-        let mut url = url::Url::parse(&discovery.authorization_endpoint)
-            .map_err(|_| "Invalid OIDC authorization endpoint".to_string())?;
-        let verifier = random_url_token(32);
-        let challenge =
-            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let scopes = binding["scopes"]
+        let scopes: Vec<String> = binding["scopes"]
             .as_array()
             .map(|items| {
                 items
                     .iter()
                     .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                    .map(str::to_string)
+                    .collect()
             })
             .unwrap_or_default();
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs
-                .append_pair("response_type", "code")
-                .append_pair("client_id", &client.client_id)
-                .append_pair("redirect_uri", ctx.redirect_uri)
-                .append_pair("scope", &scopes)
-                .append_pair("state", ctx.state)
-                .append_pair("nonce", ctx.nonce)
-                .append_pair("code_challenge", &challenge)
-                .append_pair("code_challenge_method", "S256");
-        }
+        let authorization = oidc::authorization_url(
+            &client,
+            &discovery,
+            &scopes,
+            ctx.redirect_uri,
+            ctx.state,
+            ctx.nonce,
+        )
+        .await
+        .map_err(|err| format!("OIDC authorization URL failed: {err}"))?;
         Ok(LoginStart {
-            redirect_url: url.to_string(),
-            pkce_verifier: Some(verifier),
+            redirect_url: authorization.url,
+            pkce_verifier: Some(authorization.pkce_verifier),
         })
     }
 
@@ -299,10 +288,6 @@ impl AuthProviderPlugin for OidcPlugin {
         Self::validate_secrets(secrets)?;
         let binding = Self::parse_binding_config(binding_config)?;
         let client = client_config(&provider, &binding, secrets);
-        let allow_private =
-            provider["allow_private_network"].as_bool().unwrap_or(false);
-        let allow_insecure =
-            provider["allow_insecure_http"].as_bool().unwrap_or(false);
         let discovery = oidc::discover_config(&client)
             .await
             .map_err(|err| format!("OIDC discovery failed: {err}"))?;
@@ -319,10 +304,9 @@ impl AuthProviderPlugin for OidcPlugin {
             .get("id_token")
             .and_then(Value::as_str)
             .ok_or_else(|| "OIDC provider returned no id_token".to_string())?;
-        let jwks =
-            oidc::fetch_jwks(&discovery, allow_private, allow_insecure, false)
-                .await
-                .map_err(|err| format!("OIDC JWKS fetch failed: {err}"))?;
+        let jwks = oidc::fetch_jwks(&client, &discovery)
+            .await
+            .map_err(|err| format!("OIDC JWKS fetch failed: {err}"))?;
         let claims =
             oidc::validate_id_token_config(&client, &jwks, id_token, ctx.nonce)
                 .map_err(|err| format!("OIDC ID token rejected: {err}"))?;
@@ -335,9 +319,6 @@ impl AuthProviderPlugin for OidcPlugin {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        if subject.is_empty() {
-            return Err("OIDC ID token has no subject".to_string());
-        }
         let email = claims_obj
             .get("email")
             .and_then(Value::as_str)
@@ -354,11 +335,6 @@ impl AuthProviderPlugin for OidcPlugin {
             claims: claims_obj,
         })
     }
-}
-
-fn random_url_token(bytes: usize) -> String {
-    let data: Vec<u8> = (0..bytes).map(|_| rand::random::<u8>()).collect();
-    URL_SAFE_NO_PAD.encode(data)
 }
 
 fn client_config(
@@ -482,11 +458,11 @@ fn validate_issuer(
     allow_private: bool,
     allow_insecure: bool,
 ) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.len() > MAX_ISSUER_LEN {
+    let value = raw.trim();
+    if value.is_empty() || value.len() > MAX_ISSUER_LEN {
         return Err(format!("issuer must be 1-{MAX_ISSUER_LEN} characters"));
     }
-    let url = url::Url::parse(trimmed)
+    let url = url::Url::parse(value)
         .map_err(|_| "issuer must be an absolute http(s) URL".to_string())?;
     let scheme = url.scheme();
     if scheme != "https" && !(allow_insecure && scheme == "http") {
@@ -503,7 +479,7 @@ fn validate_issuer(
         .host_str()
         .ok_or_else(|| "issuer has no host".to_string())?;
     validate_host(host, allow_private)?;
-    Ok(trimmed.to_string())
+    Ok(value.to_string())
 }
 
 fn validate_host(host: &str, allow_private: bool) -> Result<(), String> {
@@ -529,7 +505,7 @@ mod tests {
                 "issuer": "https://idp.example.com/realms/main/"
             }))
             .unwrap();
-        assert_eq!(config["issuer"], "https://idp.example.com/realms/main");
+        assert_eq!(config["issuer"], "https://idp.example.com/realms/main/");
         assert_eq!(config["allow_private_network"], false);
         assert_eq!(config["allow_insecure_http"], false);
 
@@ -627,7 +603,7 @@ mod tests {
             jwks_uri: "http://internal-idp.example/jwks".into(),
             end_session_endpoint: None,
         };
-        oidc::validate_discovery_endpoints(&config, &discovery).unwrap();
+        oidc::validate_discovery(&config, &discovery).unwrap();
     }
 
     #[test]

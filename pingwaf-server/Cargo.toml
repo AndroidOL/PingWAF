@@ -54,6 +54,7 @@ maxminddb = { workspace = true }
 # SMTP client behind the notification system's e-mail channel.
 lettre = { workspace = true }
 jsonwebtoken = { workspace = true }
+openidconnect = { workspace = true }
 # Parses the API allowlist entries (addresses and CIDR ranges).
 ipnet = { workspace = true }
 # Used to encode `RuleBundle`/`SiteConfig` so their bytes can be fingerprinted

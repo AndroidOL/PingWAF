@@ -13,6 +13,10 @@ use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
+#[cfg(test)]
+pub(crate) static ENV_PROXY_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 fn ipv4_special_use(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     a == 0 // 0.0.0.0/8 "this network"
@@ -584,6 +588,8 @@ mod tests {
 
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
+
+        let _env_guard = ENV_PROXY_TEST_LOCK.lock().await;
 
         async fn spawn_http_server(
             body: &'static str,

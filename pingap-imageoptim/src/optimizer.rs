@@ -122,7 +122,7 @@ pub(crate) fn optimize_png(info: &ImageInfo, quality: u8) -> Result<Vec<u8>> {
     let width = info.width;
     let height = info.height;
     let mut img = liq
-        .new_image(info.buffer.as_ref(), width, height, 0.0)
+        .new_image(info.buffer.as_slice(), width, height, 0.0)
         .context(ImageQuantSnafu {
             category: "png_new_image",
         })?;

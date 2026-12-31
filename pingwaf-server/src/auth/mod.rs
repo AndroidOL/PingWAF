@@ -4,6 +4,7 @@
 pub mod jwt;
 pub mod middleware;
 pub mod oidc;
+pub mod oidc_http;
 pub mod password;
 
 use crate::models::user;

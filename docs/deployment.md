@@ -775,6 +775,25 @@ Two interactions worth knowing:
 Facts worth knowing before you build, ship or debug a release — the
 reasons live in the sources this section points at.
 
+### Release builds and acceptance artifacts
+
+- Use a **release build** for deployment and final acceptance:
+  `cargo build --locked --release --bin pingwaf --features full` (or the
+  published release artifact). Debug builds may not embed the frontend assets
+  and are not valid final delivery or acceptance artifacts.
+- The dashboard is embedded from `web/dist/` at compile time (`rust-embed`).
+  Build the frontend before the Rust binary (`make build-web`), and verify the
+  release artifact serves `/` and its JS/CSS assets with HTTP 200.
+- A debug build returning `404` with `no frontend assets embedded` at `/` is a
+  debug-artifact limitation, not a release product defect; rebuild and verify a
+  release artifact instead.
+- Record the artifact's version/commit (`pingwaf --version`), commit SHA, file
+  size and SHA-256 for each release acceptance. Example from the P1 acceptance
+  run on 2026-12-31 (reference only — future builds must record their own
+  values): `pingwaf 0.33.41 (a9c302d7488496d00d16add49aa31a97ae867a97, tls=openssl)`,
+  size `50,933,640` bytes, SHA-256
+  `f71bce03d213b13c2aef9686f993a21f227f469676cec0ba3c6acc0672c131e7`.
+
 ### tokio is pinned to `=1.53.3`
 
 The workspace still pins tokio to exactly `1.53.3`
@@ -1240,11 +1259,24 @@ A hardening pass before exposing the control plane beyond localhost:
   `PINGWAF_AUTH_CENTER_ADDR` on loopback (default `127.0.0.1:9082`); the
   platform is disabled by returning `404` until enabled in
   `/api/v1/auth-center/settings`. A reverse proxy must expose the configured
-  platform `public_url` and forward it to that instance's loopback listener.
-  When multiple control-plane instances run on one host, give each a distinct
-  `PINGWAF_AUTH_CENTER_ADDR`. Every instance must share the same PostgreSQL
-  database, the same `PINGWAF_SECRET_KEY` and the same platform signing
-  material stored in `auth_center_settings`.
+  platform `public_url` and forward the `/auth-center/` path prefix to that
+  instance's loopback listener without rewriting or stripping it. Configure
+  `public_url` as an origin only (for example `https://sso.example.com`, not
+  `https://sso.example.com/auth-center`). When multiple control-plane instances
+  run on one host, give each a distinct `PINGWAF_AUTH_CENTER_ADDR`. Every
+  instance must share the same PostgreSQL database, the same
+  `PINGWAF_SECRET_KEY` and the same platform signing material stored in
+  `auth_center_settings`.
+- **Console binding callback origin.** For `consumer_kind=console`, the expected
+  redirect URI is `{console_origin}/api/v1/auth/oidc/{binding_id}/callback`.
+  The platform derives `console_origin` from `PINGWAF_PUBLIC_URL`, falling back
+  to `PINGWAF_PASSKEY_ORIGIN` (a trailing slash is trimmed); if neither is set,
+  redirect validation fails with `403` (`Console public URL is not configured`).
+  Set these variables to the externally visible console origin (HTTPS, or HTTP
+  only for loopback development), keep `PINGWAF_PUBLIC_URL` and
+  `PINGWAF_PASSKEY_ORIGIN` consistent with the deployed domain, and restart the
+  process/service after changing environment variables. Redirect URIs are
+  matched exactly.
 - **Real client IP headers.** The auth-center facade and legacy portal rate
   limiters trust `X-Real-IP` or the right-most `X-Forwarded-For` hop only from
   the loopback reverse proxy. The proxy **must overwrite** these headers from
@@ -1252,6 +1284,27 @@ A hardening pass before exposing the control plane beyond localhost:
   rate limiting. Use `GET /api/v1/auth-center/settings` (`listener_running`) and
   structured logs to check listener health; management is currently API-only
   (`/api/v1/auth-center/*`, see [`docs/api.md`](api.md)).
+
+For example, with `public_url = "https://sso.example.com"` and the default
+auth-center listener `127.0.0.1:9082`, an Nginx TLS-terminating reverse proxy
+should preserve the path prefix:
+
+```nginx
+location /auth-center/ {
+    proxy_pass http://127.0.0.1:9082;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+`proxy_pass` intentionally has no URI component, so Nginx forwards the original
+`/auth-center/...` path unchanged; do not rewrite it to `/`. Adjust the loopback
+host/port to match `PINGWAF_AUTH_CENTER_ADDR`, and keep this location separate
+from the legacy unified portal and console locations so they do not conflict.
 
 ## Backup & Recovery
 

@@ -57,7 +57,7 @@ struct RunningCenter {
     cleanup_task: tokio::task::JoinHandle<()>,
 }
 
-/// Owns the loopback listener serving the platform OIDC facade.
+/// Owns the loopback listener serving the platform OIDC facade and login pages.
 #[derive(Clone, Default)]
 pub struct AuthCenterRuntime {
     inner: Arc<tokio::sync::Mutex<Option<RunningCenter>>>,

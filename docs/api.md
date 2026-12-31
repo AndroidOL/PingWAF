@@ -7361,8 +7361,14 @@ is rejected. Legacy plaintext rows remain readable, while storing or rotating
 secrets without the key is refused (fail closed). Changing or rotating
 `PINGWAF_SECRET_KEY` does not re-encrypt existing rows: previously sealed
 authentication-center values then fail to decrypt until the original key is
-restored, so keep the key backed up and stable. Provider plugins include `oidc`
-(OpenID Connect discovery/ID token). Outbound provider requests validate every
+restored, so keep the key backed up and stable. Provider plugins are built in: `oidc` (OpenID Connect discovery/ID token),
+`oauth2` (authorization code + userinfo with configurable claim names) and
+`ldap` (credential form backed by bind/search against LDAPS or explicit
+`ldap://`/StartTLS). The OAuth2 plugin uses the Rust `oauth2` crate for
+authorization URL/PKCE construction, client authentication and token exchange
+with a custom async HTTP adapter over the shared `net_policy` reqwest client,
+so DNS validation/IP pinning, proxy disabling, redirect disabling and response
+size limits remain in force. Outbound provider requests validate every
 resolved address at connection time and pin the connection to it, so DNS
 rebinding cannot bypass the network policy. Even when `allow_private_network` is
 enabled, cloud metadata endpoints (including `169.254.169.254`,
@@ -7377,7 +7383,13 @@ registry entries at this revision and future assignments may require updating.
 RFC 1918, loopback, CGNAT and IPv6 ULA remain opt-in private ranges. NAT64
 addresses (`64:ff9b::/96` and `64:ff9b:1::/48`) are decoded per RFC 6052 and
 checked as their embedded IPv4 address (metadata remains blocked, private IPv4
-needs opt-in, invalid embeddings fail closed).
+needs opt-in, invalid embeddings fail closed). The shared OIDC client used by
+this platform, Console OIDC and the legacy unified-auth external OIDC path also
+ignores environment HTTP proxies (`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`, in
+either case), so external identity providers must be directly reachable; for
+ID-token verification, a token `kid` must match exactly when present, JWKs whose
+`use` / `key_ops` / `alg` are incompatible are rejected, and a `kid`-less token
+is accepted only when the JWKS contains exactly one usable signing key.
 
 The authentication-center tables (`auth_center_settings`, `auth_providers`,
 `auth_provider_bindings`, `auth_binding_secrets`, `auth_center_flows`,
@@ -7385,8 +7397,10 @@ The authentication-center tables (`auth_center_settings`, `auth_providers`,
 or `config-backups` upload/restore in this release; those operations leave them
 untouched. Back them up through PostgreSQL-level backups instead. Short-lived
 flow and code rows hold PKCE state, nonces and filtered identity claims in
-plaintext for their TTL; they are removed on expiry/consumption, and database
-read access and backups should be protected accordingly.
+plaintext for their TTL; flows are deleted transactionally when consumed or by
+the expiry cleanup, while consumed authorization codes are marked `used_at` and
+removed by the expiry cleanup, so database read access and backups should be
+protected accordingly.
 
 #### Scope and boundaries
 
@@ -7405,7 +7419,34 @@ provider and issuer, filters claims and issues downstream OIDC tokens. It does
 **not** merge accounts across providers, create local users or grant
 Console/Portal/Site permissions — those remain consumer responsibilities. Do not
 use email as a cross-provider identity key; the same email from two providers
-remains a different `sub`. Settings, providers and bindings each carry a monotonic
+remains a different `sub`. For OAuth2 bindings `subject_claim` must be a stable,
+unique, immutable identifier from the identity source (for example `id` or
+`sub`), not email or a display name; changing it changes the downstream
+`sub`, and a missing subject rejects login with no fallback. OAuth2 identity
+claims are built from an empty map: only the mapped `sub`, configured
+`email_claim`/`name_claim` (when present and non-empty), and claims explicitly
+listed in the binding's `extra_claims` are retained. Raw standard userinfo
+fields such as `email`, `email_verified`, `name`, `phone_number` or arbitrary
+claims are not forwarded unless explicitly configured, and mapped
+`sub`/`email`/`name` values take precedence over same-named extra claims.
+OAuth2 token exchange uses HTTP Basic first (RFC 6749 §2.3.1 form-urlencoded
+client credentials in the `Authorization` header; the form body omits
+`client_id`) and only retries with `client_secret_post` when the token endpoint
+explicitly answers HTTP 400/401 with `invalid_client`; the fallback form carries
+both `client_id` and `client_secret`. Token responses must include a
+`token_type` of `Bearer` (case-insensitive); missing, empty or other token types
+are rejected before calling userinfo. The OAuth2 connection test is an
+authorization endpoint reachability check only.
+LDAP uses `subject_attribute` and falls back to the directory entry DN when the
+attribute is absent (moving or renaming an entry then changes the subject).
+Credential login always searches for the user entry before binding as that
+entry: with `bind_dn` configured it first binds as that service account (using
+`bind_password`) and searches; with `bind_dn` empty it performs an anonymous
+bind and searches under `base_dn`, so the directory must allow anonymous search
+in that mode. Direct-bind DN templates that skip the search are not implemented;
+deployments that disallow anonymous search must configure a service-account
+binding.
+Settings, providers and bindings each carry a monotonic
 configuration version. A login flow records the versions captured at authorize
 time and is claimed atomically for processing by a single callback; before
 issuing a code, the callback locks the settings/provider/binding/flow rows in a
@@ -7441,9 +7482,23 @@ per-instance start/stop reconciliation is needed. All instances must share the s
 `PINGWAF_SECRET_KEY` and the same platform signing material (flows and codes
 live in the database, so Callback/Token may land on different instances); when
 multiple instances share a host, give each a distinct `PINGWAF_AUTH_CENTER_ADDR`.
-There is no master-secret rotation endpoint yet; manually rotating the master
-secret changes every derived downstream client secret at once, so all consumers
-must be updated together.
+LDAP credential failures are intentionally not used to lock accounts in
+PingWAF: account lockout policies remain owned by the LDAP/AD directory itself,
+and PingWAF applies per-IP rate limiting to `/auth-center/login` plus a short
+failure delay. Login usernames and passwords are bounded (256/1024 bytes),
+LDAP filters are bounded to 1024 bytes after escaping, directory attributes and
+claims have size/count limits, and LDAP searches are consumed as a stream with
+local entry-count and per-entry/total response byte caps rather than collecting
+all returned entries. These caps are enforced on decoded `ResultEntry` values
+after ldap3's BER decode; `ldap3` 0.12.1 has no public per-PDU read limit, so
+they bound accepted entry count and post-decode processing/retention but do not
+guarantee peak memory for a single oversized LDAP message. LDAP connection
+establishment (including DNS resolution and all address attempts) has a
+10-second total deadline, individual bind/search operations are bounded by
+10 seconds, and the whole credential login including connect, service bind,
+search, user bind and unbind is bounded by 30 seconds. There is no master-secret rotation endpoint yet; manually
+rotating the master secret changes every derived downstream client secret at
+once, so all consumers must be updated together.
 
 ### GET /auth-center/settings
 
@@ -7477,13 +7532,20 @@ only.
 ### POST /auth-center/providers
 
 Create a provider. Requires `name` (trimmed, 1-128 characters, unique; the
-reserved unified-auth name is rejected), `kind` (currently `oidc`) and `config`
-validated by the plugin. OIDC config accepts `issuer` (required, https unless
-explicitly allowed), `allow_private_network` (default false) and
+reserved unified-auth name is rejected), `kind` (`oidc`, `oauth2` or `ldap`)
+and `config` validated by the plugin. OIDC config accepts `issuer` (required,
+https unless explicitly allowed), `allow_private_network` (default false) and
 `allow_insecure_http` (default false; requires private-network opt-in; permits
 non-loopback HTTP endpoints when enabled, subject to the private-network and
 special-address policy); private or link-local targets are rejected unless
-explicitly allowed.
+explicitly allowed. OAuth2 config accepts `authorization_endpoint`,
+`token_endpoint`, `userinfo_endpoint`, optional `issuer`,
+`allow_private_network` and `allow_insecure_http` with the same URL/network
+policy. LDAP config accepts `url` (`ldaps://`, or `ldap://` with `start_tls` or
+explicit `allow_insecure_ldap`), `base_dn`, `user_filter` (must contain
+`{username}`), optional attribute mappings
+(`subject_attribute`/`email_attribute`/`name_attribute`/`group_attribute`),
+`start_tls`, `allow_private_network` and `allow_insecure_ldap`.
 
 ### GET /auth-center/providers/{provider_id}
 
@@ -7506,9 +7568,12 @@ references it. Success returns `{ "deleted": true }`.
 ### POST /auth-center/providers/{provider_id}/test
 
 Run the plugin connection test against the configured provider (for OIDC:
-discovery plus endpoint/network validation). Returns `{ "ok": true, "kind",
-"details" }` on success; validation/config errors are `400` and upstream
-failures `502 bad_gateway`. Secrets are never included in the response.
+discovery plus endpoint/network validation; for OAuth2: authorization endpoint
+reachability only, not a token/userinfo exchange; for LDAP: connection and
+optional service bind, with a warning when subject attributes may fall back to
+entry DN). Returns `{ "ok": true, "kind", "details" }` on success;
+validation/config errors are `400` and upstream failures `502 bad_gateway`.
+Secrets are never included in the response.
 
 ### GET /auth-center/bindings
 
@@ -7522,8 +7587,14 @@ Each item includes provider name/kind, consumer target, `enabled`, binding
 Create a binding for a provider. `consumer_kind=console|portal` requires
 `consumer_id` to be omitted; `consumer_kind=site` requires an existing site id
 and each site may have only one binding. `config` is validated by the provider
-plugin: OIDC accepts `client_id`, optional `scopes` and `extra_claims`. `secrets` accepts declared fields such as `client_secret`
-(max 1024 characters); unknown fields are rejected. Duplicate provider/consumer
+plugin: OIDC accepts `client_id`, optional `scopes` and `extra_claims`; OAuth2
+accepts `client_id`, optional `scopes`, `subject_claim`/`email_claim`/`name_claim`
+and `extra_claims`; LDAP accepts optional `bind_dn`, `scopes` and
+`extra_claims`. For LDAP, `bind_dn` is an optional service account used before
+the user search; when omitted the login uses anonymous search and therefore
+requires the directory to permit anonymous search (no direct-bind template is
+supported). `secrets` accepts declared fields such as `client_secret` or
+LDAP `bind_password` (max 1024 characters); unknown fields are rejected. Duplicate provider/consumer
 targets answer `400`; an already-bound site answers `409 conflict`; an enabled
 binding requires an enabled provider (otherwise `400`).
 
@@ -7578,7 +7649,8 @@ The platform's loopback listener (default `127.0.0.1:9082`, configurable with
 `PINGWAF_AUTH_CENTER_ADDR`) publishes the OIDC Provider facade under
 `{public_url}/auth-center`. Downstream clients use one binding's derived
 `client_id` (`binding-{consumer_kind}-{binding_id}`) and derived client secret;
-the upstream provider plugin (OIDC) is hidden behind these endpoints.
+the upstream provider plugins (OIDC, OAuth2, LDAP) are hidden behind these
+endpoints.
 Login state is one-time, cookie-bound and PKCE S256 protected; authorization
 codes are short-lived and consumed atomically. The listener is loopback-only;
 when a reverse proxy fronts it, it must overwrite `X-Real-IP` /
@@ -7628,3 +7700,25 @@ claims. Responses carry `Cache-Control: no-store`, `Pragma: no-cache` and
 
 Return the platform's ES256 signing JWK (`kty`, `crv`, `x`, `y`, `kid`, `alg`,
 `use`). Returns `404` when the platform is disabled.
+
+### GET /auth-center/login
+
+Render the platform credential form for a credential-based provider plugin
+(currently `ldap`). Requires the single-use `flow` query parameter created by
+`GET /auth-center/oauth2/authorize`; the flow is bound to the per-login state
+cookie, and expired/unknown flows or missing/duplicate cookies are refused.
+The page is served with `Cache-Control: no-store`, `Pragma: no-cache`,
+`Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`,
+`X-Content-Type-Options: nosniff` and a restrictive CSP.
+
+### POST /auth-center/login
+
+Submit LDAP credentials for the pending flow (`flow`, `csrf_token`,
+`username`, `password`). Validates same-origin `Origin`, state cookie and CSRF
+token; usernames over 256 bytes or passwords over 1024 bytes are rejected
+generically before any LDAP connection. Invalid credentials answer `401` with a
+generic error and leave the flow retryable; directory/network failures answer
+`502` without counting as password failures. A successful login claims the flow
+atomically, revalidates configuration versions and the consumer callback
+configuration, issues a one-time authorization code and redirects back to the
+downstream `redirect_uri` with `code` and `state`, clearing the flow cookie.

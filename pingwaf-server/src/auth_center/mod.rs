@@ -4,6 +4,8 @@
 //! The module provides the plugin contract, consumer bindings, runtime login
 //! flows and the OIDC Provider facade over a shared storage model.
 
+pub mod ldap;
+pub mod oauth2;
 pub mod oidc;
 pub mod runtime;
 pub mod secrets;
@@ -47,6 +49,33 @@ pub struct LoginStart {
     pub redirect_url: String,
     /// PKCE verifier the plugin generated for the upstream exchange, if any.
     pub pkce_verifier: Option<String>,
+}
+
+/// Error returned by credential-form authentication, distinguishing a wrong
+/// username/password from an unavailable upstream directory or network error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CredentialAuthError {
+    /// Username or password was rejected by the identity source.
+    InvalidCredentials,
+    /// The identity source could not be reached or answered incorrectly.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for CredentialAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidCredentials => f.write_str("invalid credentials"),
+            Self::Unavailable(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for CredentialAuthError {}
+
+impl From<String> for CredentialAuthError {
+    fn from(message: String) -> Self {
+        Self::Unavailable(message)
+    }
 }
 
 /// How a provider plugin authenticates a browser user.
@@ -163,27 +192,31 @@ pub trait AuthProviderPlugin: Send + Sync {
         _secrets: &BTreeMap<String, String>,
         _username: &str,
         _password: &str,
-    ) -> Result<ExternalIdentity, String> {
-        Err(format!(
+    ) -> Result<ExternalIdentity, CredentialAuthError> {
+        Err(CredentialAuthError::Unavailable(format!(
             "provider kind '{}' does not support credential login",
             self.kind()
-        ))
+        )))
     }
 }
 
 static OIDC_PLUGIN: oidc::OidcPlugin = oidc::OidcPlugin;
+static OAUTH2_PLUGIN: oauth2::OAuth2Plugin = oauth2::OAuth2Plugin;
+static LDAP_PLUGIN: ldap::LdapPlugin = ldap::LdapPlugin;
 
 /// Looks up a built-in plugin by its persisted `kind` value.
 pub fn plugin_for(kind: &str) -> Option<&'static dyn AuthProviderPlugin> {
     match kind.trim() {
         "oidc" => Some(&OIDC_PLUGIN),
+        "oauth2" => Some(&OAUTH2_PLUGIN),
+        "ldap" => Some(&LDAP_PLUGIN),
         _ => None,
     }
 }
 
 /// All built-in plugins in a stable order.
 pub fn plugins() -> Vec<&'static dyn AuthProviderPlugin> {
-    vec![&OIDC_PLUGIN]
+    vec![&OIDC_PLUGIN, &OAUTH2_PLUGIN, &LDAP_PLUGIN]
 }
 
 /// Builds the serialisable metadata for one plugin.
@@ -207,11 +240,14 @@ mod tests {
             .into_iter()
             .map(|p| p.kind().to_string())
             .collect();
-        assert_eq!(kinds, vec!["oidc".to_string()]);
+        assert_eq!(
+            kinds,
+            vec!["oidc".to_string(), "oauth2".to_string(), "ldap".to_string()]
+        );
         assert!(plugin_for("oidc").is_some());
         assert!(plugin_for("oidc ").is_some());
-        assert!(plugin_for("oauth2").is_none());
-        assert!(plugin_for("ldap").is_none());
+        assert!(plugin_for("oauth2").is_some());
+        assert!(plugin_for("ldap").is_some());
         assert!(plugin_for("").is_none());
     }
 

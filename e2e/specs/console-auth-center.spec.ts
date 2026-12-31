@@ -272,8 +272,11 @@ test('OAuth2 login through Auth Center completes through the OIDC facade', async
 test('LDAP StartTLS and LDAPS login pages show consumer context, reject bad passwords, and never expose credentials', async ({
   browser,
 }) => {
-  for (const kind of ['ldap-starttls', 'ldap-ldaps'] as const) {
-    const binding = bindingOf(kind)
+  const ldapBindings = fixtures.bindings.filter(
+    (item) => item.kind === 'ldap-starttls' || item.kind === 'ldap-ldaps',
+  )
+  test.skip(ldapBindings.length === 0, 'no LDAP bindings configured')
+  for (const binding of ldapBindings) {
     const context = await browser.newContext({ ignoreHTTPSErrors: true })
     const page = await context.newPage()
     await page.goto('/login')

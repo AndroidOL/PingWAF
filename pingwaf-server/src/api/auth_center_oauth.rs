@@ -1601,7 +1601,31 @@ fn html_escape(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn html_response(status: StatusCode, body: String) -> Response {
+fn form_action_policy(redirect_uri: Option<&str>) -> String {
+    let mut sources = "'self'".to_string();
+    if let Some(redirect_uri) = redirect_uri {
+        if let Ok(url) = url::Url::parse(redirect_uri) {
+            let origin = url.origin().ascii_serialization();
+            if origin != "null"
+                && !origin.contains('\'')
+                && !origin.contains(';')
+                && !sources.split(' ').any(|item| item == origin)
+            {
+                sources.push(' ');
+                sources.push_str(&origin);
+            }
+        }
+    }
+    format!(
+        "default-src 'none'; style-src 'unsafe-inline'; form-action {sources}; frame-ancestors 'none'"
+    )
+}
+
+fn html_response(
+    status: StatusCode,
+    body: String,
+    redirect_uri: Option<&str>,
+) -> Response {
     let mut response = body.into_response();
     *response.status_mut() = status;
     response.headers_mut().insert(
@@ -1620,12 +1644,12 @@ fn html_response(status: StatusCode, body: String) -> Response {
     response
         .headers_mut()
         .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    response.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
-        ),
-    );
+    let policy = form_action_policy(redirect_uri);
+    if let Ok(value) = HeaderValue::from_str(&policy) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, value);
+    }
     response
 }
 
@@ -1706,7 +1730,11 @@ async fn login_page(
     let context =
         render_consumer_context(&loaded.binding, &loaded.flow.redirect_uri);
     let html = render_login_page(&loaded.provider, flow_token, "", &context);
-    html_response(StatusCode::OK, html)
+    html_response(
+        StatusCode::OK,
+        html,
+        Some(&loaded.flow.redirect_uri),
+    )
 }
 
 async fn login_submit(
@@ -1753,6 +1781,7 @@ async fn login_submit(
                 "Invalid username or password",
                 &context,
             ),
+            Some(&loaded.flow.redirect_uri),
         );
     }
     let identity = match loaded
@@ -1781,6 +1810,7 @@ async fn login_submit(
                     "Invalid username or password",
                     &context,
                 ),
+                Some(&loaded.flow.redirect_uri),
             );
         },
         Err(CredentialAuthError::Unavailable(err)) => {
@@ -2506,13 +2536,27 @@ mod tests {
     }
     #[test]
     fn login_page_consumer_context_is_escaped() {
-        let response = html_response(StatusCode::OK, "<html></html>".into());
+        let response = html_response(StatusCode::OK, "<html></html>".into(), None);
         assert_eq!(
             response
                 .headers()
                 .get("referrer-policy")
                 .and_then(|value| value.to_str().ok()),
             Some("same-origin")
+        );
+        let response = html_response(
+            StatusCode::OK,
+            "<html></html>".into(),
+            Some("https://console.example.com/api/v1/auth/oidc/x/callback"),
+        );
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            csp.contains("form-action 'self' https://console.example.com;"),
+            "{csp}"
         );
         let binding = auth_provider_binding::Model {
             id: uuid::Uuid::new_v4(),

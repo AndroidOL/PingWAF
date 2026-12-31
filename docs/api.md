@@ -7852,7 +7852,9 @@ The page is served with `Cache-Control: no-store`, `Pragma: no-cache`,
 `Referrer-Policy: same-origin` (so same-origin form POSTs send an `Origin`
 header for validation without leaking the referrer cross-origin),
 `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and a restrictive
-CSP.
+CSP whose `form-action` allows `'self'` plus the exact validated consumer
+callback origin (needed so browsers allow the post-login redirect to a
+cross-origin Console/Portal/Site callback).
 
 ### POST /auth-center/login
 

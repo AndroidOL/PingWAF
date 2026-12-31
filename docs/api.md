@@ -4864,15 +4864,18 @@ down/up rollback does not preserve `false` values. Old configuration snapshots
 that omit the column restore with `true` for new rows (or keep the live row's
 value). Private-network access is applied consistently to discovery, token
 exchange and JWKS on the legacy portal external OIDC path; it does not alter
-site OIDC data-plane clients. Link-local, cloud metadata and special-use
-addresses (including `0.0.0.0/8`, `192.0.0.0/24`, TEST-NET ranges,
-`198.18.0.0/15`, `240.0.0.0/4`, `2001::/32` Teredo, `2001:db8::/32` and
-benchmarking/ORCHID/documentation IPv6 ranges, `2002::/16` 6to4, `fec0::/10`
+site OIDC data-plane clients. Known link-local, cloud metadata and IANA
+special-purpose ranges (including `0.0.0.0/8`, `192.0.0.0/24`, TEST-NET ranges,
+`198.18.0.0/15`, `240.0.0.0/4`, IPv6 `100::/64`, `100:0:0:1::/64`,
+`2001::/23` IETF Protocol Assignments, `2001:db8::/32`, `3fff::/20`,
+`2002::/16` 6to4, `2620:4f:8000::/48`, `5f00::/16` SRv6 SIDs, `fec0::/10`
 site-local, multicast and link-local) stay blocked even when it is enabled.
-NAT64 addresses (`64:ff9b::/96` and `64:ff9b:1::/48`) are decoded using
-RFC 6052 placement and the embedded IPv4 address is checked with the same
-policy (metadata stays blocked, private IPv4 requires opt-in, malformed
-embeddings fail closed). `issuer` address literals
+This list tracks known IANA special-purpose assignments at this revision rather
+than promising permanent exhaustiveness for future registrations. Loopback and
+IPv6 ULA remain opt-in private ranges. NAT64 addresses (`64:ff9b::/96` and
+`64:ff9b:1::/48`) are decoded using RFC 6052 placement and the embedded IPv4
+address is checked with the same policy (metadata stays blocked, private IPv4
+requires opt-in, malformed embeddings fail closed). `issuer` address literals
 require `allow_private_network` when private, and the shared OIDC client
 validates the configured issuer plus every discovery endpoint (authorization,
 token, JWKS) with the same policy before connecting, in addition to the
@@ -7364,15 +7367,17 @@ resolved address at connection time and pin the connection to it, so DNS
 rebinding cannot bypass the network policy. Even when `allow_private_network` is
 enabled, cloud metadata endpoints (including `169.254.169.254`,
 `100.100.100.200`, `192.0.0.192`, `fd00:ec2::254`, `fd20:ce::254` and their
-IPv4-mapped forms) and special-use ranges (`0.0.0.0/8`, `192.0.0.0/24`,
-`192.0.2.0/24`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`,
-`240.0.0.0/4`, `2001::/32` Teredo, `2001:db8::/32` and
-benchmarking/ORCHID/documentation IPv6 ranges, `2002::/16` 6to4, `fec0::/10`
-site-local, multicast and link-local) are always rejected; RFC 1918, loopback,
-CGNAT and IPv6 ULA remain opt-in private ranges. NAT64 addresses (`64:ff9b::/96`
-and `64:ff9b:1::/48`) are decoded per RFC 6052 and checked as their embedded
-IPv4 address (metadata remains blocked, private IPv4 needs opt-in, invalid
-embeddings fail closed).
+IPv4-mapped forms) and known IANA special-purpose ranges (`0.0.0.0/8`,
+`192.0.0.0/24`, `192.0.2.0/24`, `198.18.0.0/15`, `198.51.100.0/24`,
+`203.0.113.0/24`, `240.0.0.0/4`, IPv6 `100::/64`, `100:0:0:1::/64`,
+`2001::/23` IETF Protocol Assignments, `2001:db8::/32`, `3fff::/20`,
+`2002::/16` 6to4, `2620:4f:8000::/48`, `5f00::/16` SRv6 SIDs, `fec0::/10`
+site-local, multicast and link-local) are rejected; the list reflects known
+registry entries at this revision and future assignments may require updating.
+RFC 1918, loopback, CGNAT and IPv6 ULA remain opt-in private ranges. NAT64
+addresses (`64:ff9b::/96` and `64:ff9b:1::/48`) are decoded per RFC 6052 and
+checked as their embedded IPv4 address (metadata remains blocked, private IPv4
+needs opt-in, invalid embeddings fail closed).
 
 The authentication-center tables (`auth_center_settings`, `auth_providers`,
 `auth_provider_bindings`, `auth_binding_secrets`, `auth_center_flows`,

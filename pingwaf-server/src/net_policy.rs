@@ -42,21 +42,28 @@ fn ipv6_special_use(ip: Ipv6Addr) -> bool {
     if ipv4_compatible {
         return true;
     }
-    // 100::/64 discard-only, 2001::/32 Teredo, 2001:2::/48 benchmarking,
-    // 2001:db8::/32 documentation, 2001:10::/28 and 2001:20::/28 ORCHID,
-    // 2002::/16 6to4, 3fff::/20 documentation, and fec0::/10 deprecated
-    // site-local. 6to4/Teredo tunnel endpoints cannot be safely reduced to a
-    // plain destination here, so they are always rejected.
+    // Known IANA IPv6 special-purpose ranges (not an exhaustive registry
+    // mirror; new assignments may need updating):
+    // - 100::/64 discard-only and 100:0:0:1::/64 dummy prefix
+    // - 2001::/23 IETF Protocol Assignments (Teredo, benchmarking, ORCHID,
+    //   anycast service prefixes, etc.)
+    // - 2001:db8::/32 and 3fff::/20 documentation
+    // - 2002::/16 6to4, 2620:4f:8000::/48 direct-delegation AS112
+    // - 5f00::/16 SRv6 SIDs, fec0::/10 deprecated site-local
+    // 6to4/Teredo/transition tunnel endpoints cannot be safely reduced to a
+    // plain destination here, so they are rejected.
     (segments[0] == 0x0100
         && segments[1] == 0
         && segments[2] == 0
-        && segments[3] == 0)
-        || (segments[0] == 0x2001 && segments[1] == 0)
-        || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0)
+        && (segments[3] == 0 || segments[3] == 1))
+        || (segments[0] == 0x2001 && segments[1] <= 0x01ff)
         || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-        || (segments[0] == 0x2001 && (0x0010..=0x002f).contains(&segments[1]))
         || segments[0] == 0x2002
+        || (segments[0] == 0x2620
+            && segments[1] == 0x004f
+            && segments[2] == 0x8000)
         || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
+        || segments[0] == 0x5f00
         || (segments[0] & 0xffc0) == 0xfec0
 }
 
@@ -97,9 +104,9 @@ fn nat64_embedded_ipv4(ip: Ipv6Addr) -> Option<Result<Ipv4Addr, ()>> {
     None
 }
 
-/// Addresses reserved for special purposes outside private-network opt-in.
-/// These are never valid identity-provider destinations, even when
-/// `allow_private_network` is enabled.
+/// Known reserved/special-purpose addresses outside private-network opt-in.
+/// Kept in sync with the IPv4 special ranges and known IANA IPv6
+/// special-purpose entries; loopback and ULA remain explicitly opt-in.
 fn is_special_use_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => ipv4_special_use(v4),
@@ -360,11 +367,18 @@ mod tests {
             "2001:2::1",
             "2001::1",
             "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2001:1::1",
+            "2001:3::1",
+            "2001:4:112::1",
+            "2001:30::1",
+            "100:0:0:1::1",
             "2001:db8::1",
             "2001:10::1",
             "2001:20::1",
             "2002:a9fe:a9fe::1",
+            "2620:4f:8000::1",
             "3fff::1",
+            "5f00::1",
             "fec0::1",
             "feff::1",
             "::10.0.0.1",

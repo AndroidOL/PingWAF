@@ -332,7 +332,7 @@ fn is_valid_scope_token(scope: &str) -> bool {
 }
 
 fn validate_redirect_uri(raw: &str) -> Result<RedirectUrl, OidcError> {
-    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+    if super::oidc_http::raw_url_has_whitespace_or_control(raw) {
         return Err(OidcError("Invalid OIDC redirect URI".into()));
     }
     let url = Url::parse(raw)
@@ -347,9 +347,7 @@ fn validate_redirect_uri(raw: &str) -> Result<RedirectUrl, OidcError> {
     let host = url
         .host_str()
         .ok_or_else(|| OidcError("Invalid OIDC redirect URI".into()))?;
-    if url.scheme() == "http"
-        && !crate::auth_center::settings::is_loopback_host(host)
-    {
+    if url.scheme() == "http" && !crate::net_policy::is_loopback_host(host) {
         return Err(OidcError(
             "OIDC redirect URI must use HTTPS unless it targets a loopback address"
                 .into(),

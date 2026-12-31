@@ -93,6 +93,12 @@ pub(crate) fn authority_has_userinfo(authority: &str) -> bool {
     authority.contains('@')
 }
 
+/// True when the raw URL contains whitespace or control characters that URL
+/// parsers might silently strip or normalize.
+pub(crate) fn raw_url_has_whitespace_or_control(raw: &str) -> bool {
+    raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
 /// Validates an OIDC endpoint URL before it is sent through the controlled
 /// client. `openidconnect` may issue requests for URLs taken directly from a
 /// discovery document (for example the automatic JWKS fetch), so validating
@@ -102,6 +108,9 @@ pub fn validate_endpoint_url(
     policy: OidcHttpPolicy,
     label: &str,
 ) -> Result<Url, String> {
+    if raw_url_has_whitespace_or_control(raw) {
+        return Err(format!("OIDC {label} is not a valid URL"));
+    }
     let url = Url::parse(raw)
         .map_err(|_| format!("OIDC {label} is not a valid URL"))?;
     if url.scheme() == "http" {
@@ -113,7 +122,7 @@ pub fn validate_endpoint_url(
         if policy.loopback_only_http
             && !url
                 .host_str()
-                .is_some_and(crate::auth_center::settings::is_loopback_host)
+                .is_some_and(crate::net_policy::is_loopback_host)
         {
             return Err(format!(
                 "OIDC {label} must use loopback HTTP when loopback-only HTTP is enforced"
@@ -131,6 +140,9 @@ pub fn validate_endpoint_url(
         || url.password().is_some()
     {
         return Err(format!("OIDC {label} must not include credentials"));
+    }
+    if url.fragment().is_some() {
+        return Err(format!("OIDC {label} must not include a fragment"));
     }
     let host = url
         .host_str()
@@ -304,9 +316,8 @@ impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
 /// Create a fresh instance for every request/attempt; state is local to this
 /// instance and is never shared with another operation. Keep the instance
 /// private to one sequential protocol call chain (not concurrently shared).
-/// The type is verified by adapter tests here and will be wired into the
-/// Token Exchange / JWKS flows by the subsequent protocol migration PR.
-#[allow(dead_code)]
+/// Token Exchange uses it for per-attempt status tracking and JWKS uses it for
+/// single-operation response body capture.
 pub(crate) struct OidcHttpOperation {
     client: OidcHttpClient,
     last_status: Mutex<Option<u16>>,
@@ -314,7 +325,6 @@ pub(crate) struct OidcHttpOperation {
     capture_body: bool,
 }
 
-#[allow(dead_code)]
 impl OidcHttpOperation {
     pub(crate) fn new(policy: OidcHttpPolicy) -> Result<Self, String> {
         Self::with_timeout(policy, REQUEST_TIMEOUT, false)
@@ -395,7 +405,6 @@ impl OidcHttpOperation {
     }
 }
 
-#[allow(dead_code)]
 impl<'c> AsyncHttpClient<'c> for OidcHttpOperation {
     type Error = OidcHttpError;
     type Future = Pin<
@@ -979,7 +988,7 @@ mod tests {
         );
     }
     #[test]
-    fn endpoint_url_rejects_userinfo_including_empty_username() {
+    fn endpoint_url_rejects_userinfo_whitespace_and_fragments() {
         let policy = OidcHttpPolicy {
             allow_insecure_http: true,
             allow_private_network: true,
@@ -996,6 +1005,22 @@ mod tests {
                 .unwrap_err();
             assert!(err.contains("credentials"), "{invalid:?}: {err}");
         }
+        for invalid in [
+            "https://example.com/token with space",
+            "https://example.com/token\n",
+            "https://example.com/token\t",
+        ] {
+            let err = validate_endpoint_url(invalid, policy, "token_endpoint")
+                .unwrap_err();
+            assert!(err.contains("not a valid URL"), "{invalid:?}: {err}");
+        }
+        let err = validate_endpoint_url(
+            "https://example.com/token#fragment",
+            policy,
+            "token_endpoint",
+        )
+        .unwrap_err();
+        assert!(err.contains("fragment"), "{err}");
         for valid in [
             "https://example.com/token",
             "https://idp.example.com/token?email=user@example.com",

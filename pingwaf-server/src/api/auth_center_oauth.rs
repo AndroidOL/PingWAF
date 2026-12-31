@@ -327,7 +327,7 @@ fn redirect_uri_transport_ok(url: &url::Url) -> bool {
         "https" => url.host_str().is_some(),
         "http" => url
             .host_str()
-            .is_some_and(crate::auth_center::settings::is_loopback_host),
+            .is_some_and(crate::net_policy::is_loopback_host),
         _ => false,
     }
 }

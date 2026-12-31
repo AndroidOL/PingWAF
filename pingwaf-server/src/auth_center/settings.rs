@@ -130,7 +130,7 @@ pub fn normalize_public_url(raw: &str) -> Result<String, String> {
     let Some(host) = url.host_str() else {
         return Err("public_url must include a host".to_string());
     };
-    if url.scheme() == "http" && !is_loopback_host(host) {
+    if url.scheme() == "http" && !crate::net_policy::is_loopback_host(host) {
         return Err(
             "public_url must use HTTPS (HTTP is only allowed for localhost)"
                 .to_string(),
@@ -144,16 +144,6 @@ pub fn normalize_public_url(raw: &str) -> Result<String, String> {
     }
     url.set_path("");
     Ok(url.to_string().trim_end_matches('/').to_string())
-}
-
-/// Whether `host` names localhost or a loopback IP.
-pub fn is_loopback_host(host: &str) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
 }
 
 #[cfg(test)]

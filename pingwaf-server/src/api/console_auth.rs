@@ -358,18 +358,6 @@ pub async fn break_glass_exists(
     Ok(query.one(&state.db).await?.is_some())
 }
 
-/// Kept private to this module: no route returns raw identity rows.
-#[allow(dead_code)]
-async fn identity_count(
-    state: &AppState,
-    user_id: uuid::Uuid,
-) -> Result<u64, ApiError> {
-    Ok(console_user_identity::Entity::find()
-        .filter(console_user_identity::Column::UserId.eq(user_id))
-        .count(&state.db)
-        .await?)
-}
-
 // ─── Console OIDC providers ───────────────────────────────────────────────
 
 #[derive(Debug, Serialize)]

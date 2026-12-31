@@ -1,7 +1,5 @@
 //! Portal settings, validation, persistence and built-in provider integration.
 
-use std::net::IpAddr;
-
 use axum::extract::State;
 use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -309,7 +307,11 @@ pub(crate) fn validate_external_idp_issuer(raw: &str) -> Result<(), ApiError> {
                 .to_string(),
         ));
     }
-    if url.scheme() == "http" && !url.host_str().is_some_and(is_loopback_host) {
+    if url.scheme() == "http"
+        && !url
+            .host_str()
+            .is_some_and(crate::net_policy::is_loopback_host)
+    {
         return Err(ApiError::BadRequest(
             "the selected OIDC provider issuer must use HTTPS (HTTP is only allowed for localhost)"
                 .to_string(),
@@ -354,7 +356,7 @@ fn normalize_public_url(raw: &str) -> Result<String, ApiError> {
             "domain must include a host".to_string(),
         ));
     };
-    if url.scheme() == "http" && !is_loopback_host(host) {
+    if url.scheme() == "http" && !crate::net_policy::is_loopback_host(host) {
         return Err(ApiError::BadRequest(
             "unified auth portal must use HTTPS (HTTP is only allowed for localhost)"
                 .to_string(),
@@ -374,19 +376,12 @@ fn normalize_public_url(raw: &str) -> Result<String, ApiError> {
     Ok(url.to_string().trim_end_matches('/').to_string())
 }
 
-pub(super) fn is_loopback_host(host: &str) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
-}
-
 pub(super) fn redirect_uri_transport_ok(url: &url::Url) -> bool {
     match url.scheme() {
         "https" => url.host_str().is_some(),
-        "http" => url.host_str().is_some_and(is_loopback_host),
+        "http" => url
+            .host_str()
+            .is_some_and(crate::net_policy::is_loopback_host),
         _ => false,
     }
 }

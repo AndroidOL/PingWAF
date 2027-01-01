@@ -2553,6 +2553,9 @@ async fn clone_site(
         node.id = Set(Uuid::new_v4());
         node.site_id = Set(new_id);
         node.enabled = Set(false);
+        // Auth Center site bindings are scoped to the source site; the clone
+        // must choose its own binding instead of pointing at another site.
+        node.auth_binding_id = Set(None);
         node.created_at = Set(timestamp);
         node.updated_at = Set(timestamp);
         node.insert(&txn).await?;

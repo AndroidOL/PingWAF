@@ -37,7 +37,7 @@ use crate::models::{
     auth_binding_secret, auth_center_code, auth_center_flow,
     auth_center_setting, auth_provider, auth_provider_binding,
     console_auth_center_code, console_auth_center_identity,
-    console_auth_center_state, site,
+    console_auth_center_state, site, site_oidc,
 };
 
 const MAX_PROVIDER_NAME_LEN: usize = 128;
@@ -45,6 +45,41 @@ const CONSUMER_KINDS: [&str; 3] = ["console", "portal", "site"];
 
 fn empty_object() -> Value {
     json!({})
+}
+
+async fn notify_site_bindings_consumers(
+    state: &AppState,
+    provider_id: Option<Uuid>,
+    binding_id: Option<Uuid>,
+    actor: &str,
+) {
+    let mut query = auth_provider_binding::Entity::find()
+        .filter(auth_provider_binding::Column::ConsumerKind.eq("site"))
+        .filter(auth_provider_binding::Column::ConsumerId.is_not_null());
+    if let Some(provider_id) = provider_id {
+        query = query
+            .filter(auth_provider_binding::Column::ProviderId.eq(provider_id));
+    }
+    if let Some(binding_id) = binding_id {
+        query = query.filter(auth_provider_binding::Column::Id.eq(binding_id));
+    }
+    let rows = match query.all(&state.db).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to list site bindings for config push"
+            );
+            return;
+        },
+    };
+    let mut site_ids: HashSet<Uuid> =
+        rows.into_iter().filter_map(|row| row.consumer_id).collect();
+    let mut sorted: Vec<Uuid> = site_ids.drain().collect();
+    sorted.sort();
+    for site_id in sorted {
+        crate::grpc::notify_config_changed(state, site_id, Some(actor)).await;
+    }
 }
 
 fn bump_config_version(current: i64) -> Result<i64, ApiError> {
@@ -191,7 +226,7 @@ async fn get_settings(
 
 async fn update_settings(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Json(payload): Json<UpdateSettingsRequest>,
 ) -> Result<Json<SettingsView>, ApiError> {
     let txn = state.db.begin().await?;
@@ -305,6 +340,9 @@ async fn update_settings(
     }
     crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
+    if settings_changed {
+        notify_site_bindings_consumers(&state, None, None, &admin.email).await;
+    }
     let listener_running = state.auth_center_runtime.is_running().await;
     Ok(Json(settings_view(&row, listener_running)))
 }
@@ -684,6 +722,13 @@ async fn update_provider(
     invalidate_flows_for_bindings(&txn, &affected).await?;
     crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
+    notify_site_bindings_consumers(
+        &state,
+        Some(updated.id),
+        None,
+        &admin.email,
+    )
+    .await;
     tracing::info!(
         provider_id = %updated.id,
         provider = %name,
@@ -1237,6 +1282,7 @@ async fn update_binding(
     invalidate_flows_for_bindings(&txn, &[id]).await?;
     crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
     txn.commit().await?;
+    notify_site_bindings_consumers(&state, None, Some(id), &admin.email).await;
     tracing::info!(
         binding_id = %id,
         provider_id = %locked_provider.id,
@@ -1287,6 +1333,21 @@ pub(crate) async fn delete_binding(
             .filter(console_auth_center_code::Column::BindingId.eq(id))
             .exec(&txn)
             .await?;
+    }
+    if locked
+        .as_ref()
+        .is_some_and(|row| row.consumer_kind == "site")
+    {
+        let referenced_sites = site_oidc::Entity::find()
+            .filter(site_oidc::Column::AuthBindingId.eq(id))
+            .count(&txn)
+            .await?;
+        if referenced_sites > 0 {
+            return Err(ApiError::Conflict(
+                "remove this Auth Center binding from every site OIDC configuration first"
+                    .into(),
+            ));
+        }
     }
     invalidate_flows_for_bindings(&txn, &[id]).await?;
     auth_provider_binding::Entity::delete_by_id(id)

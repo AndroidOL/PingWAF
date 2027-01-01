@@ -4707,12 +4707,27 @@ Reads require site read permission, writes site write permission.
 Get the site's OIDC configuration, creating a disabled default when the site
 never saved one.
 
+A site selects either the legacy deployment-level OIDC provider
+(`provider_id`) or one enabled Auth Center site binding (`auth_binding_id`);
+the two fields are mutually exclusive. A binding must have
+`consumer_kind = "site"` and `consumer_id = site_id`. OIDC providers are
+connected directly from the data plane; OAuth2 and LDAP providers are brokered
+through the Auth Center OIDC facade using the binding's derived site client.
+An enabled gate whose binding is unavailable or invalid ships disabled and
+fails closed. Changing an Auth Center setting, provider or site binding pushes
+the site's updated bundle.
+
 **Response (200):**
 ```json
 {
   "id": "0d1b0f2e-…",
   "site_id": "6f1c…",
   "enabled": false,
+  "provider_id": null,
+  "provider_name": null,
+  "auth_binding_id": null,
+  "auth_binding_name": null,
+  "auth_binding_provider_kind": null,
   "issuer": "",
   "client_id": "",
   "client_secret": "",
@@ -4771,6 +4786,8 @@ An empty `path` (whole-site gate) is never gated.
 ```json
 {
   "enabled": true,
+  "provider_id": null,
+  "auth_binding_id": "9c1e…",
   "issuer": "https://keycloak.example.com/realms/main",
   "client_id": "pingap",
   "client_secret": "***",
@@ -4798,6 +4815,12 @@ with '__Host-'`, `session_ttl_seconds must be between 60 and 31536000`, and
 header the plugin must own: `Content-Length`, `Transfer-Encoding`, `Host`,
 `Connection`). Duplicate claims or headers, duplicate scopes and over-long
 values are rejected the same way; `openid` is always kept as the first scope.
+Supplying both `provider_id` and `auth_binding_id` is rejected with `400`; a
+binding that does not exist, is not a site binding for this site, or is
+unavailable/disabled while the gate is enabled is also rejected with `400`.
+Cloning a site clears `auth_binding_id` (the clone keeps OIDC disabled and must
+choose its own binding). Deleting an Auth Center binding referenced by any
+`site_oidc` row returns `409`.
 
 Enabling the gate is refused — never silently downgraded to disabled — when a
 required value is missing, checked in this order: `issuer is required while
@@ -6482,7 +6505,11 @@ recorded — the restore itself still succeeded. The preview (from the upload
 or the `preview` endpoint) reports before/after counts, additions, removals,
 changes, owner mappings and warnings.
 
-A deployment restore requires a complete schema-2 snapshot. Missing tables are rejected, while an explicitly empty table means an empty configuration. Site ownership is restored when the original owner exists, otherwise the requesting administrator is used as the explicit default owner. Uploads claiming an unsupported algorithm, excessive KDF costs, an invalid scope, a wrong password or a mismatched checksum are refused. The unified authentication platform tables (`auth_center_settings`, `auth_providers`, `auth_provider_bindings`, `auth_binding_secrets`, `auth_center_flows`, `auth_center_codes`) are not part of configuration snapshots or backups in this release and are left untouched by restore; include them in database-level backups.
+A deployment restore requires a complete schema-2 snapshot. Missing tables are rejected, while an explicitly empty table means an empty configuration. Site ownership is restored when the original owner exists, otherwise the requesting administrator is used as the explicit default owner. Uploads claiming an unsupported algorithm, excessive KDF costs, an invalid scope, a wrong password or a mismatched checksum are refused. The unified authentication platform tables (`auth_center_settings`, `auth_providers`, `auth_provider_bindings`, `auth_binding_secrets`, `auth_center_flows`, `auth_center_codes`) are not part of configuration snapshots or backups in this release and are left untouched by restore; include them in database-level backups. A
+restored `site_oidc` row may reference an existing `auth_binding_id` only when
+it belongs to that same site (`consumer_kind = "site"`, `consumer_id = site_id`);
+restores with missing/cross-site bindings or both provider and binding
+references are rejected.
 
 **Agent capability gating.** A restore is also validated against the current
 fleet before it is applied: every path scope in the snapshot is checked

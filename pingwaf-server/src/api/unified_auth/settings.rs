@@ -993,6 +993,7 @@ mod tests {
             "CREATE TEMP TABLE site_oidc (
                 id uuid PRIMARY KEY, site_id uuid NOT NULL UNIQUE,
                 enabled boolean NOT NULL, provider_id uuid,
+                auth_binding_id uuid,
                 cookie_secret text NOT NULL, redirect_path text NOT NULL,
                 logout_path text NOT NULL, redirect_url text NOT NULL,
                 cookie_name text NOT NULL, session_ttl_seconds integer NOT NULL,
@@ -1023,6 +1024,7 @@ mod tests {
                 site_id: Set(site_id),
                 enabled: Set(enabled),
                 provider_id: Set(provider_id),
+                auth_binding_id: Set(None),
                 cookie_secret: Set("0123456789abcdef".to_string()),
                 redirect_path: Set("/oauth2/callback".to_string()),
                 logout_path: Set(String::new()),

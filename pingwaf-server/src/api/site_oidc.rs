@@ -36,7 +36,10 @@ use crate::api::state::AppState;
 use crate::auth::AuthUser;
 use crate::grpc::notify_config_changed;
 use crate::models::site_oidc::{AccessMode, AuthMode};
-use crate::models::{oidc_provider, site_oidc as site_oidc_model};
+use crate::models::{
+    auth_provider, auth_provider_binding, oidc_provider,
+    site_oidc as site_oidc_model,
+};
 
 /// Substituted for a stored secret in responses. A `PUT` that sends it back
 /// keeps the stored secret; only ever sent for a secret that is set.
@@ -186,6 +189,12 @@ pub struct OidcView {
     /// Display name of that provider, so the dashboard needs no second
     /// request to render the picker's current value. `null` when unset.
     pub provider_name: Option<String>,
+    /// Auth Center site binding used instead of the legacy provider.
+    pub auth_binding_id: Option<Uuid>,
+    /// Display name of the Auth Center provider behind that binding.
+    pub auth_binding_name: Option<String>,
+    /// Auth Center provider kind (`oidc`, `oauth2`, `ldap`).
+    pub auth_binding_provider_kind: Option<String>,
     /// `"***"` when a secret is stored, `""` when it is not.
     pub cookie_secret: String,
     pub redirect_path: String,
@@ -214,6 +223,9 @@ pub struct UpdateOidcRequest {
     /// `null` clears the choice; a `PUT` that omits it keeps the stored one.
     #[serde(default, deserialize_with = "double_option")]
     pub provider_id: Option<Option<Uuid>>,
+    /// Auth Center site binding; mutually exclusive with `provider_id`.
+    #[serde(default, deserialize_with = "double_option")]
+    pub auth_binding_id: Option<Option<Uuid>>,
     /// `"***"` keeps the stored secret; `""` clears it.
     #[serde(default)]
     pub cookie_secret: Option<String>,
@@ -265,6 +277,7 @@ where
 struct ResolvedOidc {
     enabled: bool,
     provider_id: Option<Uuid>,
+    auth_binding_id: Option<Uuid>,
     cookie_secret: String,
     redirect_path: String,
     logout_path: String,
@@ -305,6 +318,19 @@ async fn show(
     Ok(Json(to_view(&state.db, &row).await?))
 }
 
+fn validate_identity_source_choice(
+    provider_id: Option<Uuid>,
+    auth_binding_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    if provider_id.is_some() && auth_binding_id.is_some() {
+        return Err(ApiError::BadRequest(
+            "provider_id and auth_binding_id are mutually exclusive"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// `PUT /api/v1/sites/{site_id}/oidc`
 async fn update(
     State(state): State<AppState>,
@@ -322,6 +348,7 @@ async fn update(
     let mut resolved = ResolvedOidc {
         enabled: row.enabled,
         provider_id: row.provider_id,
+        auth_binding_id: row.auth_binding_id,
         cookie_secret: row.cookie_secret.clone(),
         redirect_path: row.redirect_path.clone(),
         logout_path: row.logout_path.clone(),
@@ -342,6 +369,9 @@ async fn update(
     // Absent key keeps the stored provider; an explicit `null` clears it.
     if let Some(provider_id) = payload.provider_id {
         resolved.provider_id = provider_id;
+    }
+    if let Some(auth_binding_id) = payload.auth_binding_id {
+        resolved.auth_binding_id = auth_binding_id;
     }
     resolved.cookie_secret = merge_secret(
         payload.cookie_secret,
@@ -423,13 +453,35 @@ async fn update(
         ));
     }
 
+    validate_identity_source_choice(
+        resolved.provider_id,
+        resolved.auth_binding_id,
+    )?;
+    if let Some(binding_id) = resolved.auth_binding_id {
+        let binding = auth_provider_binding::Entity::find_by_id(binding_id)
+            .one(&state.db)
+            .await?
+            .ok_or_else(|| {
+                ApiError::BadRequest(
+                    "auth_binding_id does not match a configured Auth Center binding"
+                        .to_string(),
+                )
+            })?;
+        if binding.consumer_kind != "site" || binding.consumer_id != Some(id) {
+            return Err(ApiError::BadRequest(
+                "auth_binding_id must belong to this site".to_string(),
+            ));
+        }
+    }
+
     // An enabled gate with a half-filled configuration would lock the site
     // out; reject instead of silently downgrading to disabled.
-    guard_enabled(&state, &resolved).await?;
+    guard_enabled(&state, id, &resolved).await?;
 
     let mut active: site_oidc_model::ActiveModel = row.into();
     active.enabled = Set(resolved.enabled);
     active.provider_id = Set(resolved.provider_id);
+    active.auth_binding_id = Set(resolved.auth_binding_id);
     active.cookie_secret = Set(resolved.cookie_secret);
     active.redirect_path = Set(resolved.redirect_path);
     active.logout_path = Set(resolved.logout_path);
@@ -739,6 +791,7 @@ fn validate_access_rules(
 /// believes authentication is on must not be left with a public site.
 async fn guard_enabled(
     state: &AppState,
+    site_id: Uuid,
     resolved: &ResolvedOidc,
 ) -> Result<(), ApiError> {
     if !resolved.enabled {
@@ -756,39 +809,68 @@ async fn guard_enabled(
         ))
     })?;
     if auth_mode.allows_oidc() {
-        let Some(provider_id) = resolved.provider_id else {
-            return Err(ApiError::BadRequest(
-                "provider_id is required while the provider is used"
-                    .to_string(),
-            ));
-        };
-        // The provider must exist *and* be enabled: pointing an enforcing gate
-        // at a provider an operator has switched off would leave the site
-        // either open or broken, and neither is what "enabled" was meant to
-        // say.
-        let provider = oidc_provider::Entity::find_by_id(provider_id)
-            .one(&state.db)
-            .await?
-            .ok_or_else(|| {
-                ApiError::BadRequest(
-                    "provider_id does not match a configured provider"
+        if let Some(binding_id) = resolved.auth_binding_id {
+            match crate::auth_center::consumer::resolve_site_oidc_binding(
+                &state.db, site_id, binding_id,
+            )
+            .await
+            {
+                Ok(Some(_)) => {},
+                Ok(None) => {
+                    return Err(ApiError::BadRequest(
+                        "the selected Auth Center binding is unavailable or disabled"
+                            .to_string(),
+                    ));
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        site_id = %site_id,
+                        binding_id = %binding_id,
+                        error = %err,
+                        "site oidc auth-center binding validation failed"
+                    );
+                    return Err(ApiError::BadRequest(
+                        "the selected Auth Center binding is invalid"
+                            .to_string(),
+                    ));
+                },
+            }
+        } else {
+            let Some(provider_id) = resolved.provider_id else {
+                return Err(ApiError::BadRequest(
+                    "provider_id or auth_binding_id is required while the provider is used"
                         .to_string(),
-                )
-            })?;
-        if !provider.enabled {
-            return Err(ApiError::BadRequest(
-                "the selected provider is disabled; enable it first"
-                    .to_string(),
-            ));
-        }
-        // A provider row can be written straight into the database, so the
-        // fields the plugin needs are checked here too rather than trusted.
-        if provider.issuer.trim().is_empty()
-            || provider.client_id.trim().is_empty()
-        {
-            return Err(ApiError::BadRequest(
-                "the selected provider has no issuer or client_id".to_string(),
-            ));
+                ));
+            };
+            // The provider must exist *and* be enabled: pointing an enforcing gate
+            // at a provider an operator has switched off would leave the site
+            // either open or broken, and neither is what "enabled" was meant to
+            // say.
+            let provider = oidc_provider::Entity::find_by_id(provider_id)
+                .one(&state.db)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "provider_id does not match a configured provider"
+                            .to_string(),
+                    )
+                })?;
+            if !provider.enabled {
+                return Err(ApiError::BadRequest(
+                    "the selected provider is disabled; enable it first"
+                        .to_string(),
+                ));
+            }
+            // A provider row can be written straight into the database, so the
+            // fields the plugin needs are checked here too rather than trusted.
+            if provider.issuer.trim().is_empty()
+                || provider.client_id.trim().is_empty()
+            {
+                return Err(ApiError::BadRequest(
+                    "the selected provider has no issuer or client_id"
+                        .to_string(),
+                ));
+            }
         }
     }
     if resolved.cookie_secret.is_empty() {
@@ -858,12 +940,43 @@ async fn to_view(
             .map(|provider| provider.name),
         None => None,
     };
+    let (auth_binding_name, auth_binding_provider_kind) = match row
+        .auth_binding_id
+    {
+        Some(binding_id) => {
+            match auth_provider_binding::Entity::find_by_id(binding_id)
+                .one(db)
+                .await?
+            {
+                Some(binding)
+                    if binding.consumer_kind == "site"
+                        && binding.consumer_id == Some(row.site_id) =>
+                {
+                    match auth_provider::Entity::find_by_id(binding.provider_id)
+                        .one(db)
+                        .await?
+                    {
+                        Some(provider) => {
+                            (Some(provider.name), Some(provider.kind))
+                        },
+                        None => (None, None),
+                    }
+                },
+                Some(_) => (None, None),
+                None => (None, None),
+            }
+        },
+        None => (None, None),
+    };
     Ok(OidcView {
         id: row.id,
         site_id: row.site_id,
         enabled: row.enabled,
         provider_id: row.provider_id,
         provider_name,
+        auth_binding_id: row.auth_binding_id,
+        auth_binding_name,
+        auth_binding_provider_kind,
         cookie_secret: mask_secret(&row.cookie_secret),
         redirect_path: row.redirect_path.clone(),
         logout_path: row.logout_path.clone(),
@@ -893,6 +1006,7 @@ fn default_row(site_id: Uuid) -> site_oidc_model::Model {
         site_id,
         enabled: false,
         provider_id: None,
+        auth_binding_id: None,
         cookie_secret: String::new(),
         redirect_path: DEFAULT_REDIRECT_PATH.to_string(),
         logout_path: String::new(),
@@ -933,6 +1047,7 @@ async fn find_or_create(
         site_id: Set(row.site_id),
         enabled: Set(row.enabled),
         provider_id: Set(row.provider_id),
+        auth_binding_id: Set(row.auth_binding_id),
         cookie_secret: Set(row.cookie_secret),
         redirect_path: Set(row.redirect_path),
         logout_path: Set(row.logout_path),
@@ -963,6 +1078,7 @@ mod tests {
         let mut value = ResolvedOidc {
             enabled: true,
             provider_id: Some(Uuid::new_v4()),
+            auth_binding_id: None,
             cookie_secret: "0123456789abcdef".to_string(),
             redirect_path: DEFAULT_REDIRECT_PATH.to_string(),
             logout_path: String::new(),
@@ -1271,5 +1387,20 @@ mod tests {
         assert_eq!(AccessMode::ALLOW_ALL, row.access_mode);
         assert_eq!(json!([]), row.claims_to_headers);
         assert_eq!(json!([]), row.access_rules);
+    }
+    #[test]
+    fn provider_and_auth_center_binding_are_mutually_exclusive() {
+        let provider_id = Uuid::new_v4();
+        let binding_id = Uuid::new_v4();
+        assert!(validate_identity_source_choice(None, None).is_ok());
+        assert!(
+            validate_identity_source_choice(Some(provider_id), None).is_ok()
+        );
+        assert!(validate_identity_source_choice(None, Some(binding_id)).is_ok());
+        assert!(validate_identity_source_choice(
+            Some(provider_id),
+            Some(binding_id)
+        )
+        .is_err());
     }
 }

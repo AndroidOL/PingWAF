@@ -139,6 +139,10 @@ pub struct Model {
     /// The provider this site authenticates against. `None` = not chosen yet,
     /// which is why the API refuses to enable the gate.
     pub provider_id: Option<Uuid>,
+    /// Optional Auth Center site binding used instead of `provider_id`.
+    /// Mutually exclusive with the legacy provider reference.
+    #[serde(default)]
+    pub auth_binding_id: Option<Uuid>,
     /// Key the session cookie is encrypted with; at least 16 characters while
     /// enabled.
     pub cookie_secret: String,

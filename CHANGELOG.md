@@ -37,6 +37,18 @@ verbatim for reference and attribution, and is not maintained here.
   keep the post-login target server-side, limit per-browser active flows and
   clean expired/consumed state while never removing identity mappings.
 
+- **Site OIDC through the unified authentication platform (P2C, opt-in per site).**
+  A site OIDC gate can reference one enabled Auth Center site binding
+  (`site_oidc.auth_binding_id`, mutually exclusive with the legacy
+  `provider_id`). OIDC providers are connected directly from the data plane
+  using the upstream client credentials, while OAuth2 and LDAP providers are
+  brokered through the Auth Center OIDC facade with the binding's derived site
+  client. The site panel lists the site's enabled Auth Center bindings;
+  cloning a site clears the binding, deleting a referenced binding returns
+  `409`, configuration restore validates binding ownership/mutual exclusion,
+  and Auth Center setting/provider/binding changes push affected site bundles.
+  Missing, disabled or invalid bindings ship the gate disabled (fail-closed).
+
 - **OIDC cookie secret generator and validation.** The site OIDC panel can
   generate a random 64-character lowercase hexadecimal cookie secret
   (32 random bytes, 256 bits of entropy) and validates manual input against the

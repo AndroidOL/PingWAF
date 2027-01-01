@@ -34,6 +34,8 @@ import {
   resolveOidcBlockedReason,
   resolveUnifiedAuthSource,
   savePreviousUnifiedProvider,
+  siteAuthCenterBindingApi,
+  siteAuthCenterBindingKeys,
   siteOidcApi,
   siteOidcKeys,
   toggleUnifiedAuthProvider,
@@ -112,6 +114,20 @@ describe('site OIDC API contract', () => {
     expect(OIDC_SECRET_MASK).toBe('***')
   })
 
+  it('lists Auth Center site bindings for the site panel', () => {
+    const src = read('src/api/siteOidc.ts')
+    expect(src).toContain(
+      'apiClient.get<SiteAuthCenterBinding[]>(',
+    )
+    expect(src).toContain('/auth-center/consumers/site/${siteId}/bindings')
+    expect(siteAuthCenterBindingKeys.all).toEqual(['site-auth-center-bindings'])
+    expect(siteAuthCenterBindingKeys.list('s1')).toEqual([
+      'site-auth-center-bindings',
+      's1',
+    ])
+    expect(siteAuthCenterBindingApi.list).toBeTypeOf('function')
+  })
+
   it('defaultSiteOidc matches the server default row', () => {
     const { created_at, updated_at, ...rest } = defaultSiteOidc('site-1')
     expect(rest).toEqual({
@@ -120,6 +136,9 @@ describe('site OIDC API contract', () => {
       enabled: false,
       provider_id: null,
       provider_name: null,
+      auth_binding_id: null,
+      auth_binding_name: null,
+      auth_binding_provider_kind: null,
       cookie_secret: '',
       redirect_path: OIDC_DEFAULT_REDIRECT_PATH,
       logout_path: '',
@@ -195,6 +214,20 @@ describe('OIDC cookie secret validation and save guard', () => {
   }
   const resolve = (overrides: Partial<typeof base> = {}) =>
     resolveOidcBlockedReason({ ...base, ...overrides })
+
+  it('accepts an Auth Center binding as the identity source', () => {
+    expect(
+      resolve({
+        enabled: true,
+        providerId: null,
+        authBindingId: 'binding-1',
+        cookieSecret: secret('a'.repeat(16)),
+      }),
+    ).toBeNull()
+    expect(
+      resolve({ enabled: true, providerId: null, authBindingId: null }),
+    ).toBe('providerRequired')
+  })
 
   it('matches the server length contract: 16 characters and 256 UTF-8 bytes', () => {
     expect(
@@ -557,6 +590,8 @@ describe('OidcPanel contract', () => {
 describe('site OIDC locale contract', () => {
   const OIDC_KEYS = [
     'saved', 'provider', 'providerPickerHint', 'providerNone',
+    'authCenterBinding', 'authCenterBindingHint', 'authCenterBindingNone',
+    'authCenterBindingUnavailable',
     'providerRequired', 'cookieSecret', 'cookieSecretHint',
     'cookieSecretRequired', 'cookieSecretGenerate',
     'storedSecret', 'endpoints', 'endpointsHint',

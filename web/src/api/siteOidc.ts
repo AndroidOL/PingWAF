@@ -4,6 +4,7 @@ import type {
   CreateOidcProviderRequest,
   CreateVisitorRequest,
   OidcProvider,
+  SiteAuthCenterBinding,
   SiteOidc,
   UnifiedAuthSettings,
   UpdateOidcProviderRequest,
@@ -71,6 +72,20 @@ export const siteOidcKeys = {
   detail: (siteId: string) => [...siteOidcKeys.all, siteId] as const,
 }
 
+/** Enabled Auth Center bindings available to one site's OIDC gate. */
+export const siteAuthCenterBindingApi = {
+  list: (siteId: string) =>
+    apiClient.get<SiteAuthCenterBinding[]>(
+      `/auth-center/consumers/site/${siteId}/bindings`,
+    ),
+}
+
+export const siteAuthCenterBindingKeys = {
+  all: ['site-auth-center-bindings'] as const,
+  list: (siteId: string) =>
+    [...siteAuthCenterBindingKeys.all, siteId] as const,
+}
+
 const COOKIE_SECRET_GENERATION_BYTES = 32
 
 /**
@@ -116,6 +131,7 @@ export function resolveOidcBlockedReason(input: {
   enabled: boolean
   authMode: string
   providerId: string | null
+  authBindingId?: string | null
   accessMode: string
   usableRuleCount: number
   cookieSecret: { value: string; stored: boolean; cleared: boolean }
@@ -137,7 +153,11 @@ export function resolveOidcBlockedReason(input: {
     }
     return null
   }
-  if (input.authMode !== 'local' && input.providerId === null) {
+  if (
+    input.authMode !== 'local' &&
+    input.providerId === null &&
+    (input.authBindingId ?? null) === null
+  ) {
     return 'providerRequired'
   }
   if (
@@ -282,6 +302,9 @@ export function defaultSiteOidc(siteId: string): SiteOidc {
     enabled: false,
     provider_id: null,
     provider_name: null,
+    auth_binding_id: null,
+    auth_binding_name: null,
+    auth_binding_provider_kind: null,
     cookie_secret: '',
     redirect_path: OIDC_DEFAULT_REDIRECT_PATH,
     logout_path: '',

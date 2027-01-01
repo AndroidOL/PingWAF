@@ -151,6 +151,18 @@ advisory transaction lock and re-check the invariant before commit, keeping the
 local break-glass administrator mandatory. Console logout still clears only
 local Console tokens and does not end the auth-center or upstream IdP session.
 
+Site OIDC gates can reference one enabled Auth Center site binding
+(`site_oidc.auth_binding_id`, mutually exclusive with the legacy
+`provider_id`). The control plane resolves the binding server-side and checks
+that it belongs to the same site; OIDC upstreams are compiled as direct
+connections with the binding's upstream client, while OAuth2/LDAP upstreams
+use the Auth Center facade with the derived per-binding site client secret.
+Missing, disabled, conflicting or malformed bindings compile the OIDC gate
+disabled (fail-closed), Auth Center setting/provider/site-binding changes push
+affected site bundles, site clones clear the binding, deleting a referenced
+binding is refused with `409`, and configuration restore rejects bindings
+that are missing, belong to another site, or coexist with `provider_id`.
+
 ## 4. Residual risks and operational limits
 
 - **Reverse proxy trust is a deployment responsibility.** If the proxy passes

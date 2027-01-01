@@ -657,6 +657,56 @@ async fn reference_exists<C: ConnectionTrait>(
         .is_some())
 }
 
+async fn validate_site_oidc_auth_binding<C: ConnectionTrait>(
+    db: &C,
+    row: &Value,
+) -> Result<(), DbErr> {
+    let Some(binding_raw) = row
+        .get("auth_binding_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return Ok(());
+    };
+    let has_provider = row
+        .get("provider_id")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    if has_provider {
+        return Err(DbErr::Custom(
+            "site_oidc cannot reference both provider_id and auth_binding_id"
+                .to_string(),
+        ));
+    }
+    let binding_id = Uuid::parse_str(binding_raw).map_err(|_| {
+        DbErr::Custom("site_oidc auth_binding_id is not a UUID".to_string())
+    })?;
+    let Some(site_id) =
+        json_key(row, "site_id").and_then(|raw| Uuid::parse_str(&raw).ok())
+    else {
+        return Err(DbErr::Custom(
+            "site_oidc auth_binding_id requires a valid site_id".to_string(),
+        ));
+    };
+    let exists = db
+        .query_one(statement(
+            db,
+            "SELECT 1 AS present FROM auth_provider_bindings \
+             WHERE id = $1 AND consumer_kind = 'site' AND consumer_id = $2"
+                .to_string(),
+            vec![binding_id.into(), site_id.into()],
+        ))
+        .await?
+        .is_some();
+    if !exists {
+        return Err(DbErr::Custom(
+            "site_oidc auth_binding_id must reference an Auth Center site binding for the same site"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn validate_references<C: ConnectionTrait>(
     db: &C,
     tables: &[PreparedTable],
@@ -665,7 +715,10 @@ async fn validate_references<C: ConnectionTrait>(
         for row in &prepared.rows {
             let mut refs = Vec::new();
             match prepared.spec.name {
-                "site_oidc" => refs.push(("provider_id", "oidc_providers")),
+                "site_oidc" => {
+                    validate_site_oidc_auth_binding(db, row).await?;
+                    refs.push(("provider_id", "oidc_providers"));
+                },
                 "visitor_site_grants" => {
                     refs.push(("visitor_id", "site_visitors"));
                     refs.push(("site_id", "sites"));

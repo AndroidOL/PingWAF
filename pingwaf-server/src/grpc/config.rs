@@ -39,6 +39,7 @@ use crate::api::waf_settings::{
     clamp_body_stage_timeout_secs, DEFAULT_BODY_STAGE_TIMEOUT_SECS,
     MAX_BODY_STAGE_TIMEOUT_SECS,
 };
+use crate::auth_center::consumer::SiteOidcBindingConfig;
 use crate::models::{
     acme_challenge, action, bot_protection, cache_rules, certificate_links,
     challenge_settings, characteristic, client_cert_status, defense_settings,
@@ -1461,6 +1462,7 @@ fn basic_auth_to_proto(
 fn oidc_to_proto(
     row: Option<&site_oidc::Model>,
     provider: Option<&oidc_provider::Model>,
+    auth_center: Option<&SiteOidcBindingConfig>,
 ) -> Option<OidcConfig> {
     let row = row?;
     let disabled = || {
@@ -1491,7 +1493,37 @@ fn oidc_to_proto(
     // authenticate anyone at all (the row predates the choice, or the foreign
     // key was `SET NULL` by a delete), so the gate ships disabled rather than
     // half-built.
-    if auth_mode.allows_oidc() && provider.is_none() {
+    if auth_mode.allows_oidc()
+        && row.auth_binding_id.is_some()
+        && auth_center.is_none()
+    {
+        tracing::warn!(
+            site_id = %row.site_id,
+            "oidc auth-center binding is unavailable or invalid; shipping the gate disabled"
+        );
+        return disabled();
+    }
+    if auth_mode.allows_oidc()
+        && row.auth_binding_id.is_none()
+        && auth_center.is_some()
+    {
+        tracing::warn!(
+            site_id = %row.site_id,
+            "oidc auth-center binding was resolved without a binding reference; shipping the gate disabled"
+        );
+        return disabled();
+    }
+    if auth_mode.allows_oidc()
+        && provider.is_some()
+        && (auth_center.is_some() || row.auth_binding_id.is_some())
+    {
+        tracing::warn!(
+            site_id = %row.site_id,
+            "oidc has both a legacy provider and an auth-center binding; shipping the gate disabled"
+        );
+        return disabled();
+    }
+    if auth_mode.allows_oidc() && provider.is_none() && auth_center.is_none() {
         if row.enabled {
             tracing::warn!(
                 site_id = %row.site_id,
@@ -1501,42 +1533,54 @@ fn oidc_to_proto(
         return disabled();
     }
     // The fields the provider contributes, empty when there is no provider —
-    // the plugin only reads them on the flows that have one.
+    // the plugin only reads them on the flows that have one. A site using an
+    // Auth Center binding gets the resolved direct/broker configuration from
+    // the internal consumer adapter instead of the legacy provider row.
     let (scopes, provider_usable, issuer, client_id, client_secret) =
-        match provider {
-            Some(provider) => {
-                let scopes = match site_oidc_api::decode_scopes(
-                    &provider.scopes,
-                ) {
-                    Ok(scopes) => scopes,
-                    Err(error) => {
-                        tracing::warn!(
-                            site_id = %row.site_id,
-                            provider_id = %provider.id,
-                            error = %error,
-                            "oidc scopes are unreadable; shipping the gate disabled"
-                        );
-                        return disabled();
-                    },
-                };
-                let usable = provider.enabled
-                    && !provider.issuer.trim().is_empty()
-                    && !provider.client_id.trim().is_empty();
-                (
-                    scopes,
-                    usable,
-                    provider.issuer.clone(),
-                    provider.client_id.clone(),
-                    provider.client_secret.clone(),
-                )
-            },
-            None => (
-                Vec::new(),
+        if let Some(auth_center) = auth_center {
+            (
+                auth_center.scopes.clone(),
                 true,
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
+                auth_center.issuer.clone(),
+                auth_center.client_id.clone(),
+                auth_center.client_secret.clone(),
+            )
+        } else {
+            match provider {
+                Some(provider) => {
+                    let scopes = match site_oidc_api::decode_scopes(
+                        &provider.scopes,
+                    ) {
+                        Ok(scopes) => scopes,
+                        Err(error) => {
+                            tracing::warn!(
+                                site_id = %row.site_id,
+                                provider_id = %provider.id,
+                                error = %error,
+                                "oidc scopes are unreadable; shipping the gate disabled"
+                            );
+                            return disabled();
+                        },
+                    };
+                    let usable = provider.enabled
+                        && !provider.issuer.trim().is_empty()
+                        && !provider.client_id.trim().is_empty();
+                    (
+                        scopes,
+                        usable,
+                        provider.issuer.clone(),
+                        provider.client_id.clone(),
+                        provider.client_secret.clone(),
+                    )
+                },
+                None => (
+                    Vec::new(),
+                    true,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            }
         };
     let claims_to_headers = match site_oidc_api::decode_claims(
         &row.claims_to_headers,
@@ -1835,6 +1879,41 @@ pub async fn build_rule_bundle_with_groups(
         )
         .await;
     }
+    let auth_center_oidc = match oidc
+        .as_ref()
+        .and_then(|row| row.auth_binding_id)
+    {
+        Some(binding_id) => {
+            if oidc.as_ref().and_then(|row| row.provider_id).is_some() {
+                tracing::warn!(
+                    site_id = %site_row.id,
+                    binding_id = %binding_id,
+                    "site oidc has both provider_id and auth_binding_id; shipping the gate disabled"
+                );
+                None
+            } else {
+                match crate::auth_center::consumer::resolve_site_oidc_binding(
+                    db,
+                    site_row.id,
+                    binding_id,
+                )
+                .await
+                {
+                    Ok(resolved) => resolved,
+                    Err(err) => {
+                        tracing::warn!(
+                            site_id = %site_row.id,
+                            binding_id = %binding_id,
+                            error = %err,
+                            "site oidc auth-center binding is invalid; shipping the gate disabled"
+                        );
+                        None
+                    },
+                }
+            }
+        },
+        None => None,
+    };
     let rewrites = load_rewrite_rules(db, site_row.id).await?;
     let err_pages = load_error_pages(db).await?;
     let certificates = load_certificates(db, site_row.id).await?;
@@ -2043,7 +2122,11 @@ pub async fn build_rule_bundle_with_groups(
         origin_verify_cert,
         response_replace: response_replace_to_proto(site_row),
         ai_crawl,
-        oidc: oidc_to_proto(oidc.as_ref(), oidc_provider_row.as_ref()),
+        oidc: oidc_to_proto(
+            oidc.as_ref(),
+            oidc_provider_row.as_ref(),
+            auth_center_oidc.as_ref(),
+        ),
         log_settings,
         path_exceptions: path_exceptions_to_proto(&path_exceptions),
         tunnels,
@@ -4071,5 +4154,133 @@ mod response_rate_proto_tests {
         let mut row = fixture();
         row.mitigation_timeout_seconds = -1;
         assert!(!rate_limit_to_proto(&row).response_enabled);
+    }
+}
+
+#[cfg(test)]
+mod site_oidc_auth_center_tests {
+    use super::*;
+    use chrono::Utc;
+    use serde_json::json;
+
+    fn site_oidc_row(
+        auth_binding_id: Option<Uuid>,
+        provider_id: Option<Uuid>,
+    ) -> site_oidc::Model {
+        let now = Utc::now();
+        site_oidc::Model {
+            id: Uuid::new_v4(),
+            site_id: Uuid::new_v4(),
+            enabled: true,
+            provider_id,
+            auth_binding_id,
+            cookie_secret: "0123456789abcdef".to_string(),
+            redirect_path: "/oauth2/callback".to_string(),
+            logout_path: String::new(),
+            redirect_url: "https://app.test/oauth2/callback".to_string(),
+            cookie_name: "pingap_oidc".to_string(),
+            session_ttl_seconds: 43200,
+            claims_to_headers: json!([]),
+            auth_mode: "oidc".to_string(),
+            access_mode: "allow_all".to_string(),
+            access_rules: json!([]),
+            created_at: now,
+            updated_at: now,
+            path: String::new(),
+            match_type: "prefix".to_string(),
+        }
+    }
+
+    fn legacy_provider(id: Uuid) -> oidc_provider::Model {
+        let now = Utc::now();
+        oidc_provider::Model {
+            id,
+            name: "legacy".to_string(),
+            enabled: true,
+            issuer: "https://legacy-idp.test".to_string(),
+            client_id: "legacy-client".to_string(),
+            client_secret: "legacy-secret".to_string(),
+            scopes: json!(["openid", "email"]),
+            allow_private_network: false,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn auth_center_binding() -> SiteOidcBindingConfig {
+        SiteOidcBindingConfig {
+            issuer: "https://auth-center.test/auth-center".to_string(),
+            client_id: "binding-site-1".to_string(),
+            client_secret: "derived-secret".to_string(),
+            scopes: vec!["openid".to_string(), "email".to_string()],
+        }
+    }
+
+    #[test]
+    fn auth_center_binding_compiles_enabled_without_legacy_provider() {
+        let binding_id = Uuid::new_v4();
+        let row = site_oidc_row(Some(binding_id), None);
+        let config =
+            oidc_to_proto(Some(&row), None, Some(&auth_center_binding()))
+                .expect("oidc config");
+        assert!(config.enabled);
+        assert_eq!(config.issuer, "https://auth-center.test/auth-center");
+        assert_eq!(config.client_id, "binding-site-1");
+        assert_eq!(config.client_secret, "derived-secret");
+        assert_eq!(config.scopes, vec!["openid", "email"]);
+    }
+
+    #[test]
+    fn missing_or_conflicting_auth_center_binding_ships_disabled() {
+        let binding_id = Uuid::new_v4();
+        let row = site_oidc_row(Some(binding_id), None);
+        let missing = oidc_to_proto(Some(&row), None, None).unwrap();
+        assert!(!missing.enabled);
+
+        let provider_id = Uuid::new_v4();
+        let provider = legacy_provider(provider_id);
+        let conflict = oidc_to_proto(
+            Some(&row),
+            Some(&provider),
+            Some(&auth_center_binding()),
+        )
+        .unwrap();
+        assert!(!conflict.enabled);
+
+        let row_with_provider =
+            site_oidc_row(Some(binding_id), Some(provider_id));
+        let both_refs =
+            oidc_to_proto(Some(&row_with_provider), Some(&provider), None)
+                .unwrap();
+        assert!(!both_refs.enabled);
+
+        let row_without_binding = site_oidc_row(None, None);
+        let unexpected = oidc_to_proto(
+            Some(&row_without_binding),
+            None,
+            Some(&auth_center_binding()),
+        )
+        .unwrap();
+        assert!(!unexpected.enabled);
+
+        // Local-auth sites do not use the OIDC binding; a stale reference
+        // must not disable local visitor sign-in.
+        let mut local = site_oidc_row(Some(binding_id), None);
+        local.auth_mode = "local".to_string();
+        let local_config = oidc_to_proto(Some(&local), None, None).unwrap();
+        assert!(local_config.enabled);
+        assert!(local_config.issuer.is_empty());
+    }
+
+    #[test]
+    fn legacy_provider_still_compiles_enabled() {
+        let provider_id = Uuid::new_v4();
+        let provider = legacy_provider(provider_id);
+        let row = site_oidc_row(None, Some(provider_id));
+        let config = oidc_to_proto(Some(&row), Some(&provider), None).unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.issuer, "https://legacy-idp.test");
+        assert_eq!(config.client_id, "legacy-client");
+        assert_eq!(config.client_secret, "legacy-secret");
     }
 }

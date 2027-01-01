@@ -515,6 +515,105 @@ pub async fn console_oidc_admin_count<C: ConnectionTrait>(
     Ok(console_oidc_admin_user_ids(db).await?.len() as i64)
 }
 
+/// Data-plane OIDC configuration resolved from an Auth Center site binding.
+/// For OIDC upstreams this is the upstream client directly; for OAuth2/LDAP
+/// it targets the Auth Center facade with the derived site client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteOidcBindingConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub scopes: Vec<String>,
+}
+
+/// Resolves one site's Auth Center binding for data-plane compilation.
+///
+/// `Ok(None)` means the reference is unavailable by explicit state (missing
+/// binding/provider, disabled platform/binding/provider, or wrong consumer);
+/// malformed configuration, secret decryption or database failures return
+/// `Err` so the caller can fail closed instead of shipping an open gate.
+pub async fn resolve_site_oidc_binding<C: ConnectionTrait>(
+    db: &C,
+    site_id: Uuid,
+    binding_id: Uuid,
+) -> Result<Option<SiteOidcBindingConfig>, String> {
+    let Some(settings) = load_enabled_settings(db).await? else {
+        return Ok(None);
+    };
+    let Some(binding) = auth_provider_binding::Entity::find_by_id(binding_id)
+        .one(db)
+        .await
+        .map_err(|err| format!("auth-center binding query failed: {err}"))?
+    else {
+        return Ok(None);
+    };
+    if !binding.enabled
+        || binding.consumer_kind != "site"
+        || binding.consumer_id != Some(site_id)
+    {
+        return Ok(None);
+    }
+    let Some(provider) = auth_provider::Entity::find_by_id(binding.provider_id)
+        .one(db)
+        .await
+        .map_err(|err| format!("auth-center provider query failed: {err}"))?
+    else {
+        return Ok(None);
+    };
+    if !provider.enabled {
+        return Ok(None);
+    }
+    let Some(plugin) = plugin_for(&provider.kind) else {
+        return Err(format!(
+            "unsupported auth-center provider kind '{}'",
+            provider.kind
+        ));
+    };
+    let provider_config = plugin
+        .validate_provider_config(&provider.config)
+        .map_err(|err| format!("provider configuration invalid: {err}"))?;
+    let secrets = load_binding_secrets(db, binding.id).await?;
+    let binding_config = plugin
+        .validate_binding_config(&binding.config, &secrets)
+        .map_err(|err| format!("binding configuration invalid: {err}"))?;
+    let scopes = scopes_from_binding_config(&binding_config)?;
+    if provider.kind == "oidc" {
+        let issuer = provider_config["issuer"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "provider issuer is missing".to_string())?
+            .to_string();
+        let client_id = binding_config["client_id"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "binding client_id is missing".to_string())?
+            .to_string();
+        let client_secret =
+            secrets.get("client_secret").cloned().unwrap_or_default();
+        Ok(Some(SiteOidcBindingConfig {
+            issuer,
+            client_id,
+            client_secret,
+            scopes,
+        }))
+    } else {
+        // OAuth2 and LDAP are brokered through the Auth Center OIDC facade;
+        // the data plane only receives the derived site client credentials.
+        let issuer = runtime::issuer(&settings.public_url);
+        let client_id = runtime::client_id_for_binding("site", binding.id);
+        let client_secret = runtime::client_secret_for_binding(
+            &settings.master_secret,
+            binding.id,
+        );
+        Ok(Some(SiteOidcBindingConfig {
+            issuer,
+            client_id,
+            client_secret,
+            scopes,
+        }))
+    }
+}
+
 /// Deletes expired Console Auth Center states (ciphertext rows) and expired or
 /// consumed Console codes. Identity mappings are never touched.
 pub async fn cleanup_console_auth_center_state<C: ConnectionTrait>(
@@ -567,5 +666,323 @@ mod tests {
             !discovery.issuer.contains("127.0.0.1"),
             "internal loopback address must never be the issuer"
         );
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::migration::Migrator;
+    use crate::models::{
+        auth_binding_secret, auth_center_setting, auth_provider,
+        auth_provider_binding, site, user,
+    };
+    use chrono::Utc;
+    use sea_orm::{ActiveModelTrait, Database, DatabaseConnection, Set};
+    use sea_orm_migration::MigratorTrait;
+    use serde_json::json;
+
+    async fn setup_db() -> (DatabaseConnection, Uuid) {
+        let url = std::env::var("PINGWAF_TEST_DATABASE_URL").expect(
+            "set PINGWAF_TEST_DATABASE_URL to a throwaway PostgreSQL database",
+        );
+        let db = Database::connect(&url).await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        db.execute_unprepared("DELETE FROM auth_binding_secrets")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM auth_provider_bindings")
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM auth_providers")
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "DELETE FROM sites WHERE domain = 'site-binding-test.example'",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "DELETE FROM users WHERE email = 'site-binding-test@example.com'",
+        )
+        .await
+        .unwrap();
+        let now = Utc::now();
+        let user_id = Uuid::new_v4();
+        user::ActiveModel {
+            id: Set(user_id),
+            email: Set("site-binding-test@example.com".into()),
+            password_hash: Set("hash".into()),
+            auth_source: Set(crate::models::auth_source::LOCAL.into()),
+            break_glass: Set(false),
+            name: Set(None),
+            role: Set(crate::models::role::ADMIN.into()),
+            disabled: Set(false),
+            must_change_password: Set(false),
+            token_version: Set(0),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let site_id = Uuid::new_v4();
+        site::ActiveModel {
+            id: Set(site_id),
+            user_id: Set(user_id),
+            name: Set("Site binding test".into()),
+            domain: Set("site-binding-test.example".into()),
+            alternate_domains: Set(Vec::new()),
+            target_tags: Set(Vec::new()),
+            status: Set("active".into()),
+            plan: Set("free".into()),
+            cache_quota_mb: Set(1024),
+            cache_max_file_size_mb: Set(None),
+            cache_type_limits_mb: Set(None),
+            cache_type_policy: Set(None),
+            image_optimization: Set(None),
+            response_compression_enabled: Set(false),
+            trust_proxy_headers: Set(false),
+            trusted_header: Set("x-forwarded-for".into()),
+            trust_last_hop: Set(true),
+            failover_policy: Set("inherit".into()),
+            trusted_proxy_ranges: Set(Vec::new()),
+            forwarded_headers: Set("append".into()),
+            trusted_proxy_group_ids: Set(Vec::new()),
+            origin_verify_cert: Set(None),
+            downstream_timeout_secs: Set(60),
+            response_replace: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let settings = auth_center_setting::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active: auth_center_setting::ActiveModel = settings.into();
+        active.enabled = Set(true);
+        active.public_url = Set("https://auth.example.com".into());
+        active.master_secret = Set("master-secret".into());
+        active.private_key_der_b64 = Set("legacy-key".into());
+        active.jwk_x = Set("x".into());
+        active.jwk_y = Set("y".into());
+        active.kid = Set("kid".into());
+        active.config_version = Set(1);
+        active.updated_at = Set(now);
+        active.update(&db).await.unwrap();
+        (db, site_id)
+    }
+
+    async fn seed_provider(
+        db: &DatabaseConnection,
+        kind: &str,
+        config: Value,
+    ) -> auth_provider::Model {
+        let now = Utc::now();
+        auth_provider::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            name: Set(format!("{kind}-provider")),
+            kind: Set(kind.to_string()),
+            enabled: Set(true),
+            config: Set(config),
+            config_version: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    async fn seed_binding(
+        db: &DatabaseConnection,
+        provider_id: Uuid,
+        site_id: Uuid,
+        config: Value,
+    ) -> auth_provider_binding::Model {
+        let now = Utc::now();
+        auth_provider_binding::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            provider_id: Set(provider_id),
+            consumer_kind: Set("site".into()),
+            consumer_id: Set(Some(site_id)),
+            enabled: Set(true),
+            config: Set(config),
+            config_version: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    async fn seed_secret(
+        db: &DatabaseConnection,
+        binding_id: Uuid,
+        value: &str,
+    ) {
+        auth_binding_secret::ActiveModel {
+            binding_id: Set(binding_id),
+            field: Set("client_secret".into()),
+            value: Set(value.to_string()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    async fn drop_binding(db: &DatabaseConnection, binding_id: Uuid) {
+        db.execute_unprepared(&format!(
+            "DELETE FROM auth_binding_secrets WHERE binding_id = '{binding_id}'"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "DELETE FROM auth_provider_bindings WHERE id = '{binding_id}'"
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PINGWAF_TEST_DATABASE_URL pointing at a throwaway PostgreSQL"]
+    async fn site_binding_resolution_supports_direct_oidc_and_broker_modes() {
+        let (db, site_id) = setup_db().await;
+
+        // Direct OIDC upstream: data plane talks to the external IdP with the
+        // binding's upstream client credentials and scopes.
+        let oidc_provider = seed_provider(
+            &db,
+            "oidc",
+            json!({"issuer": "https://idp.example.com", "allow_private_network": false}),
+        )
+        .await;
+        let oidc_binding = seed_binding(
+            &db,
+            oidc_provider.id,
+            site_id,
+            json!({"client_id": "upstream-client", "scopes": ["openid", "email"]}),
+        )
+        .await;
+        seed_secret(&db, oidc_binding.id, "upstream-secret").await;
+        let resolved = resolve_site_oidc_binding(&db, site_id, oidc_binding.id)
+            .await
+            .unwrap()
+            .expect("oidc site binding resolves");
+        assert_eq!(resolved.issuer, "https://idp.example.com");
+        assert_eq!(resolved.client_id, "upstream-client");
+        assert_eq!(resolved.client_secret, "upstream-secret");
+        assert_eq!(
+            resolved.scopes,
+            vec!["openid".to_string(), "email".to_string()]
+        );
+        assert!(resolve_site_oidc_binding(
+            &db,
+            Uuid::new_v4(),
+            oidc_binding.id
+        )
+        .await
+        .unwrap()
+        .is_none());
+        db.execute_unprepared(&format!(
+            "UPDATE auth_provider_bindings SET enabled = false, config_version = config_version + 1 WHERE id = '{}'",
+            oidc_binding.id
+        ))
+        .await
+        .unwrap();
+        assert!(resolve_site_oidc_binding(&db, site_id, oidc_binding.id)
+            .await
+            .unwrap()
+            .is_none());
+        drop_binding(&db, oidc_binding.id).await;
+
+        // OAuth2 upstream: data plane uses the Auth Center facade and the
+        // derived per-binding site client.
+        let oauth_provider = seed_provider(
+            &db,
+            "oauth2",
+            json!({
+                "issuer": "https://oauth.example.com",
+                "authorization_endpoint": "https://oauth.example.com/authorize",
+                "token_endpoint": "https://oauth.example.com/token",
+                "userinfo_endpoint": "https://oauth.example.com/userinfo",
+            }),
+        )
+        .await;
+        let oauth_binding = seed_binding(
+            &db,
+            oauth_provider.id,
+            site_id,
+            json!({"client_id": "oauth-client"}),
+        )
+        .await;
+        let broker = resolve_site_oidc_binding(&db, site_id, oauth_binding.id)
+            .await
+            .unwrap()
+            .expect("oauth2 site binding resolves");
+        assert_eq!(broker.issuer, "https://auth.example.com/auth-center");
+        assert_eq!(
+            broker.client_id,
+            format!("binding-site-{}", oauth_binding.id)
+        );
+        assert_eq!(
+            broker.client_secret,
+            runtime::client_secret_for_binding(
+                "master-secret",
+                oauth_binding.id
+            )
+        );
+        assert!(broker.scopes.contains(&"openid".to_string()));
+        drop_binding(&db, oauth_binding.id).await;
+
+        // LDAP upstream: also brokered through the facade.
+        let ldap_provider = seed_provider(
+            &db,
+            "ldap",
+            json!({
+                "url": "ldaps://ldap.example.com:636",
+                "base_dn": "ou=people,dc=example,dc=com",
+                "user_filter": "(uid={username})",
+            }),
+        )
+        .await;
+        let ldap_binding =
+            seed_binding(&db, ldap_provider.id, site_id, json!({})).await;
+        let ldap_broker =
+            resolve_site_oidc_binding(&db, site_id, ldap_binding.id)
+                .await
+                .unwrap()
+                .expect("ldap site binding resolves");
+        assert_eq!(ldap_broker.issuer, "https://auth.example.com/auth-center");
+        assert_eq!(
+            ldap_broker.client_id,
+            format!("binding-site-{}", ldap_binding.id)
+        );
+        db.execute_unprepared(&format!(
+            "UPDATE auth_providers SET enabled = false, config_version = config_version + 1 WHERE id = '{}'",
+            ldap_provider.id
+        ))
+        .await
+        .unwrap();
+        assert!(resolve_site_oidc_binding(&db, site_id, ldap_binding.id)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Disabled platform resolves to None for every binding.
+        db.execute_unprepared(
+            "UPDATE auth_center_settings SET enabled = false WHERE id = 1",
+        )
+        .await
+        .unwrap();
+        assert!(resolve_site_oidc_binding(&db, site_id, ldap_binding.id)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

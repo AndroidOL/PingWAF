@@ -25,6 +25,8 @@ import { Select } from '@/components/ui/Select'
 import {
   siteOidcApi,
   siteOidcKeys,
+  siteAuthCenterBindingApi,
+  siteAuthCenterBindingKeys,
   defaultSiteOidc,
   generateCookieSecret,
   oidcProviderApi,
@@ -103,6 +105,12 @@ export function OidcPanel() {
   const providersQuery = useQuery({
     queryKey: oidcProviderKeys.all,
     queryFn: oidcProviderApi.list,
+    retry: false,
+  })
+  const authCenterBindingsQuery = useQuery({
+    queryKey: siteAuthCenterBindingKeys.list(siteId),
+    queryFn: () => siteAuthCenterBindingApi.list(siteId),
+    enabled: Boolean(siteId),
     retry: false,
   })
   const unifiedAuthQuery = useQuery({
@@ -236,6 +244,7 @@ export function OidcPanel() {
       return siteOidcApi.update(siteId, {
         enabled: payload.enabled,
         provider_id: payload.provider_id,
+        auth_binding_id: payload.auth_binding_id,
         cookie_secret: toSecret(cookieSecret),
         redirect_path: payload.redirect_path,
         logout_path: payload.logout_path,
@@ -288,6 +297,7 @@ export function OidcPanel() {
         enabled: config.enabled,
         authMode: config.auth_mode,
         providerId: config.provider_id,
+        authBindingId: config.auth_binding_id,
         accessMode: config.access_mode,
         usableRuleCount,
         cookieSecret,
@@ -316,6 +326,7 @@ export function OidcPanel() {
   const showUnifiedAuthSwitch =
     config !== null &&
     config.auth_mode !== 'local' &&
+    config.auth_binding_id === null &&
     builtinProviderId !== '' &&
     (Boolean(unifiedAuthQuery.data?.enabled) || usesUnifiedAuth)
   const selectableProviders = (providersQuery.data ?? []).filter(
@@ -323,6 +334,12 @@ export function OidcPanel() {
       !provider.managed &&
       (provider.enabled || provider.id === config?.provider_id),
   )
+  const authCenterBindings = authCenterBindingsQuery.data ?? []
+  const selectedAuthCenterBindingMissing =
+    config?.auth_binding_id != null &&
+    !authCenterBindings.some(
+      (binding) => binding.id === config.auth_binding_id,
+    )
   const availableProviderIds = new Set(
     selectableProviders.map((provider) => provider.id),
   )
@@ -369,7 +386,7 @@ export function OidcPanel() {
       availableProviderIds,
     )
     savePreviousUnifiedProvider(siteId, next.previousProviderId)
-    patch({ provider_id: next.providerId })
+    patch({ provider_id: next.providerId, auth_binding_id: null })
   }
 
   return (
@@ -503,32 +520,76 @@ export function OidcPanel() {
                       </>
                     )}
                     {!usesUnifiedAuth && (
-                      <Select
-                        label={t('pages.oidc.provider')}
-                        hint={t('pages.oidc.providerPickerHint')}
-                        value={config.provider_id ?? ''}
-                        disabled={!canWrite}
-                        onChange={(event) =>
-                          patch({
-                            provider_id:
+                      <>
+                        <Select
+                          label={t('pages.oidc.provider')}
+                          hint={t('pages.oidc.providerPickerHint')}
+                          value={config.provider_id ?? ''}
+                          disabled={!canWrite}
+                          onChange={(event) =>
+                            patch({
+                              provider_id:
+                                event.target.value === ''
+                                  ? null
+                                  : event.target.value,
+                              auth_binding_id: null,
+                            })
+                          }
+                          options={[
+                            {
+                              value: '',
+                              label: t('pages.oidc.providerNone'),
+                            },
+                            ...selectableProviders.map((provider) => ({
+                              value: provider.id,
+                              label: provider.enabled
+                                ? provider.name
+                                : `${provider.name} (${t('common.disabled')})`,
+                            })),
+                          ]}
+                        />
+                        <Select
+                          label={t('pages.oidc.authCenterBinding')}
+                          hint={t('pages.oidc.authCenterBindingHint')}
+                          value={config.auth_binding_id ?? ''}
+                          disabled={!canWrite}
+                          onChange={(event) => {
+                            const nextBinding =
                               event.target.value === ''
                                 ? null
-                                : event.target.value,
-                          })
-                        }
-                        options={[
-                          {
-                            value: '',
-                            label: t('pages.oidc.providerNone'),
-                          },
-                          ...selectableProviders.map((provider) => ({
-                            value: provider.id,
-                            label: provider.enabled
-                              ? provider.name
-                              : `${provider.name} (${t('common.disabled')})`,
-                          })),
-                        ]}
-                      />
+                                : event.target.value
+                            if (nextBinding === null) {
+                              patch({ auth_binding_id: null })
+                            } else {
+                              patch({
+                                auth_binding_id: nextBinding,
+                                provider_id: null,
+                              })
+                            }
+                          }}
+                          options={[
+                            {
+                              value: '',
+                              label: t('pages.oidc.authCenterBindingNone'),
+                            },
+                            ...authCenterBindings.map((binding) => ({
+                              value: binding.id,
+                              label: `${binding.provider_name} (${binding.provider_kind})`,
+                            })),
+                            ...(selectedAuthCenterBindingMissing
+                              ? [
+                                  {
+                                    value: config.auth_binding_id as string,
+                                    label: `${
+                                      config.auth_binding_name ??
+                                      config.auth_binding_id
+                                    } (${t('pages.oidc.authCenterBindingUnavailable')})`,
+                                  },
+                                ]
+                              : []),
+                          ]}
+                        />
+                      </>
                     )}
                   </>
                 )}

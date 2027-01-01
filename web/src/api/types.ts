@@ -3254,6 +3254,12 @@ export interface SiteOidc {
   provider_id: string | null
   /** Its display name, so the picker needs no second request. */
   provider_name: string | null
+  /** Auth Center site binding used instead of the legacy provider. */
+  auth_binding_id: string | null
+  /** Display name of the Auth Center provider behind that binding. */
+  auth_binding_name: string | null
+  /** Auth Center provider kind (`oidc`, `oauth2` or `ldap`). */
+  auth_binding_provider_kind: string | null
   /** `'***'` when a secret is stored; `''` when none is. */
   cookie_secret: string
   redirect_path: string
@@ -3301,6 +3307,15 @@ export type UpdateOidcRequest = Partial<
   >
 > & {
   provider_id?: string | null
+  auth_binding_id?: string | null
+}
+
+/** One enabled Auth Center site binding available to a site. */
+export interface SiteAuthCenterBinding {
+  id: string
+  provider_id: string
+  provider_name: string
+  provider_kind: string
 }
 
 /** Secret sent back to keep the stored one unchanged. */

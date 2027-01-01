@@ -1191,8 +1191,16 @@ async fn callback_inner(
             );
         },
     };
-    finish_login_flow(state, &binding, &provider, &normalized, &row, identity)
-        .await
+    finish_login_flow(
+        state,
+        &binding,
+        &provider,
+        &normalized,
+        &row,
+        identity,
+        false,
+    )
+    .await
 }
 
 fn login_state_invalid() -> Response {
@@ -1210,6 +1218,7 @@ async fn finish_login_flow(
     normalized: &Value,
     flow: &auth_center_flow::Model,
     identity: ExternalIdentity,
+    credential_form: bool,
 ) -> Response {
     let scopes: HashSet<String> =
         flow.scope.split_whitespace().map(str::to_string).collect();
@@ -1377,6 +1386,12 @@ async fn finish_login_flow(
         if !current_flow.downstream_state.is_empty() {
             pairs.append_pair("state", &current_flow.downstream_state);
         }
+    }
+    if credential_form {
+        return html_response(
+            StatusCode::OK,
+            render_callback_bridge(redirect.as_str()),
+        );
     }
     let mut response = Redirect::to(redirect.as_str()).into_response();
     apply_no_store_headers(&mut response);
@@ -1601,31 +1616,7 @@ fn html_escape(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn form_action_policy(redirect_uri: Option<&str>) -> String {
-    let mut sources = "'self'".to_string();
-    if let Some(redirect_uri) = redirect_uri {
-        if let Ok(url) = url::Url::parse(redirect_uri) {
-            let origin = url.origin().ascii_serialization();
-            if origin != "null"
-                && !origin.contains('\'')
-                && !origin.contains(';')
-                && !sources.split(' ').any(|item| item == origin)
-            {
-                sources.push(' ');
-                sources.push_str(&origin);
-            }
-        }
-    }
-    format!(
-        "default-src 'none'; style-src 'unsafe-inline'; form-action {sources}; frame-ancestors 'none'"
-    )
-}
-
-fn html_response(
-    status: StatusCode,
-    body: String,
-    redirect_uri: Option<&str>,
-) -> Response {
+fn html_response(status: StatusCode, body: String) -> Response {
     let mut response = body.into_response();
     *response.status_mut() = status;
     response.headers_mut().insert(
@@ -1637,19 +1628,15 @@ fn html_response(
         HeaderValue::from_static("nosniff"),
     );
     apply_no_store_headers(&mut response);
-    response.headers_mut().insert(
-        HeaderName::from_static("referrer-policy"),
-        HeaderValue::from_static("same-origin"),
-    );
     response
         .headers_mut()
         .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    let policy = form_action_policy(redirect_uri);
-    if let Ok(value) = HeaderValue::from_str(&policy) {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, value);
-    }
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
     response
 }
 
@@ -1672,6 +1659,19 @@ fn render_consumer_context(
     }
 }
 
+/// Bridges a successful credential-form POST (a same-origin form submission)
+/// to the cross-origin consumer callback. Under a strict `form-action 'self'`
+/// CSP a form POST that directly answers 303 to another origin is blocked by
+/// Chromium because the redirect belongs to the form submission navigation;
+/// this same-origin HTML page continues with a normal meta-refresh navigation
+/// that is not governed by form-action.
+fn render_callback_bridge(target: &str) -> String {
+    let escaped = html_escape(target);
+    format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url={escaped}"><title>Continue sign-in</title></head><body><p>Continuing sign-in…</p><p><a href="{escaped}">Continue</a></p></body></html>"#
+    )
+}
+
 fn render_login_page(
     provider: &auth_provider::Model,
     flow_token: &str,
@@ -1687,7 +1687,7 @@ fn render_login_page(
         )
     };
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PingWAF Sign in</title>
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="origin"><title>PingWAF Sign in</title>
 <style>body{{font-family:system-ui,sans-serif;background:#f6f7f9;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}}.card{{background:#fff;padding:2rem;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.08);width:min(92vw,380px)}}h1{{margin:0 0 .5rem;font-size:1.5rem}}.muted{{color:#667}}label{{display:block;margin:.8rem 0;font-size:.9rem}}input{{display:block;width:100%;box-sizing:border-box;padding:.55rem;margin-top:.25rem;border:1px solid #ccd;border-radius:6px}}button{{width:100%;padding:.65rem;margin-top:.6rem;border:0;border-radius:6px;background:#f05a28;color:#fff;font-weight:600;cursor:pointer}}.alert{{background:#fee;color:#a00;padding:.6rem;border-radius:6px;margin:.8rem 0}}</style></head>
 <body><main class="card"><h1>Sign in</h1><p class="muted">{consumer}</p><p class="muted">{provider}</p>{alert}<form method="post" action="/auth-center/login">
 <input type="hidden" name="flow" value="{flow}">
@@ -1730,7 +1730,7 @@ async fn login_page(
     let context =
         render_consumer_context(&loaded.binding, &loaded.flow.redirect_uri);
     let html = render_login_page(&loaded.provider, flow_token, "", &context);
-    html_response(StatusCode::OK, html, Some(&loaded.flow.redirect_uri))
+    html_response(StatusCode::OK, html)
 }
 
 async fn login_submit(
@@ -1777,7 +1777,6 @@ async fn login_submit(
                 "Invalid username or password",
                 &context,
             ),
-            Some(&loaded.flow.redirect_uri),
         );
     }
     let identity = match loaded
@@ -1806,7 +1805,6 @@ async fn login_submit(
                     "Invalid username or password",
                     &context,
                 ),
-                Some(&loaded.flow.redirect_uri),
             );
         },
         Err(CredentialAuthError::Unavailable(err)) => {
@@ -1852,6 +1850,7 @@ async fn login_submit(
         &loaded.normalized,
         &loaded.flow,
         identity,
+        true,
     )
     .await;
     clear_state_cookie(response, &settings, flow_token)
@@ -2532,19 +2531,13 @@ mod tests {
     }
     #[test]
     fn login_page_consumer_context_is_escaped() {
-        let response =
-            html_response(StatusCode::OK, "<html></html>".into(), None);
+        let response = html_response(StatusCode::OK, "<html></html>".into());
         assert_eq!(
             response
                 .headers()
                 .get("referrer-policy")
                 .and_then(|value| value.to_str().ok()),
-            Some("same-origin")
-        );
-        let response = html_response(
-            StatusCode::OK,
-            "<html></html>".into(),
-            Some("https://console.example.com/api/v1/auth/oidc/x/callback"),
+            Some("no-referrer")
         );
         let csp = response
             .headers()
@@ -2552,8 +2545,12 @@ mod tests {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
         assert!(
-            csp.contains("form-action 'self' https://console.example.com;"),
-            "{csp}"
+            csp.contains("form-action 'self';"),
+            "login HTML must keep form-action restricted to self: {csp}"
+        );
+        assert!(
+            !csp.contains("console.example.com"),
+            "consumer callback origins must not be added to form-action: {csp}"
         );
         let binding = auth_provider_binding::Model {
             id: uuid::Uuid::new_v4(),
@@ -2586,6 +2583,14 @@ mod tests {
         assert!(html.contains("Dex &lt;script&gt;"));
         assert!(!html.contains("<unsafe>"));
         assert!(html.contains("action=\"/auth-center/login\""));
+        assert!(html.contains("<meta name=\"referrer\" content=\"origin\">"));
+        let bridge =
+            render_callback_bridge("https://console.example.com/cb?a=1&b=2");
+        assert!(bridge.contains("http-equiv=\"refresh\""));
+        assert!(bridge.contains(
+            "content=\"0;url=https://console.example.com/cb?a=1&amp;b=2\""
+        ));
+        assert!(bridge.contains("name=\"referrer\" content=\"no-referrer\""));
     }
 
     #[test]

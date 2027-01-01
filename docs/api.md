@@ -7779,12 +7779,16 @@ Render the platform credential form for a credential-based provider plugin
 cookie, and expired/unknown flows or missing/duplicate cookies are refused.
 The page shows the escaped consuming application context and provider name
 (for example `PingWAF Console (console.example.com)`) and is served with
-`Cache-Control: no-store`, `Pragma: no-cache`, `Referrer-Policy: same-origin`
-(so same-origin form POSTs send an `Origin` header for validation without
-leaking the referrer cross-origin), `X-Frame-Options: DENY`,
-`X-Content-Type-Options: nosniff` and a restrictive CSP whose `form-action`
-allows `'self'` plus the exact validated consumer callback origin (needed so
-browsers allow the post-login redirect to a cross-origin consumer callback).
+`Cache-Control: no-store`, `Pragma: no-cache`, `Referrer-Policy: no-referrer`,
+`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and a restrictive
+CSP whose `form-action` is fixed to `'self'`. The HTML carries
+`<meta name="referrer" content="origin">` so a browser form POST still sends
+the same-origin `Origin` header (with only the origin as referrer, never the
+one-time flow URL). On successful credential login the server returns a
+same-origin bridge page (200, `no-store`/`no-referrer`, strict CSP) whose
+meta-refresh navigation continues to the validated consumer callback; this
+keeps `form-action 'self'` strict even though browsers also apply it to
+redirects caused by a form submission.
 
 ### POST /auth-center/login
 

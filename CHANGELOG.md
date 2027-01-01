@@ -14,13 +14,14 @@ verbatim for reference and attribution, and is not maintained here.
 
 - **P2A minimal auth UI groundwork.** The auth-center credential login page now
   displays the escaped consuming application context and provider name, keeps
-  the same-origin `Origin` header valid for browser form submissions
-  (`Referrer-Policy: same-origin`) and allows only the exact validated consumer
-  callback origin in the CSP `form-action` directive so cross-origin post-login
-  redirects work. The Console login page supports an optional Auth Center source
-  badge when the backend reports it, and the OIDC callback page prefers a
-  server-provided `redirect_after` with same-origin path validation while
-  preserving the legacy `next` behavior.
+  `Referrer-Policy: no-referrer` and a strict `form-action 'self'` CSP while
+  using `<meta name="referrer" content="origin">` so browser form POSTs still
+  send the same-origin `Origin` header. Successful credential login returns a
+  same-origin bridge page whose meta-refresh navigation continues to the
+  validated consumer callback. The Console login page supports an optional
+  Auth Center source badge when the backend reports it, and the OIDC callback
+  page prefers a server-provided `redirect_after` with same-origin path
+  validation while preserving the legacy `next` behavior.
 
 - **OIDC cookie secret generator and validation.** The site OIDC panel can
   generate a random 64-character lowercase hexadecimal cookie secret

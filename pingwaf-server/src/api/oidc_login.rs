@@ -772,6 +772,24 @@ async fn prune_console_flow_cookies(
     Ok(clears)
 }
 
+fn console_config_mismatch(
+    metadata: &auth_center_consumer::ConsoleBindingMetadata,
+    settings_config_version: i64,
+    provider_config_version: i64,
+    binding_config_version: i64,
+) -> Option<&'static str> {
+    if metadata.settings_config_version != settings_config_version {
+        return Some("settings_config_changed");
+    }
+    if metadata.provider_config_version != provider_config_version {
+        return Some("provider_config_changed");
+    }
+    if metadata.binding_config_version != binding_config_version {
+        return Some("binding_config_changed");
+    }
+    None
+}
+
 async fn start_auth_center_login(
     state: AppState,
     headers: HeaderMap,
@@ -821,6 +839,9 @@ async fn start_auth_center_login(
     console_auth_center_state::ActiveModel {
         state_hash: Set(state_hash.clone()),
         binding_id: Set(binding_id),
+        settings_config_version: Set(start.settings_config_version),
+        provider_config_version: Set(start.provider_config_version),
+        binding_config_version: Set(start.binding_config_version),
         nonce: Set(nonce),
         pkce_verifier: Set(sealed),
         redirect_after: Set(next),
@@ -913,6 +934,9 @@ pub async fn start_auth_center_link_response(
     console_auth_center_state::ActiveModel {
         state_hash: Set(state_hash.clone()),
         binding_id: Set(binding_id),
+        settings_config_version: Set(start.settings_config_version),
+        provider_config_version: Set(start.provider_config_version),
+        binding_config_version: Set(start.binding_config_version),
         nonce: Set(nonce),
         pkce_verifier: Set(sealed),
         redirect_after: Set("/admin-auth?tab=users".into()),
@@ -1054,12 +1078,25 @@ async fn callback_auth_center(
         auth_center_consumer::console_binding_metadata(&state.db, binding_id)
             .await
             .map_err(ApiError::internal_generic)?;
-    if metadata.is_none() {
+    let Some(metadata) = metadata else {
         return Ok(login_error_with_cookie(
             &state,
             "provider_disabled",
             Some(&cookie_name),
         ));
+    };
+    if let Some(reason) = console_config_mismatch(
+        &metadata,
+        row.settings_config_version,
+        row.provider_config_version,
+        row.binding_config_version,
+    ) {
+        tracing::warn!(
+            binding_id = %binding_id,
+            reason = %reason,
+            "console auth-center binding configuration changed after login start"
+        );
+        return Ok(login_error_with_cookie(&state, reason, Some(&cookie_name)));
     }
     let redirect_uri = callback_url(&state, binding_id)?;
     let identity = match auth_center_consumer::exchange_console_code(
@@ -1127,16 +1164,17 @@ async fn callback_auth_center(
                 &[],
             ));
         };
-        match complete_auth_center_link(
-            &state,
+        let link_request = AuthCenterLinkRequest {
             binding_id,
             target_user_id,
             admin_id,
             admin_version,
-            &identity,
-        )
-        .await?
-        {
+            settings_config_version: row.settings_config_version,
+            provider_config_version: row.provider_config_version,
+            binding_config_version: row.binding_config_version,
+            identity: &identity,
+        };
+        match complete_auth_center_link(&state, &link_request).await? {
             Ok(identity_id) => {
                 tracing::info!(
                     event = "console_auth_center_identity_linked",
@@ -1173,6 +1211,39 @@ async fn callback_auth_center(
         }
     }
 
+    // Re-check configuration after the upstream ID token was issued and
+    // before creating the one-time Console code. The policy lock serializes
+    // this check with provider/binding updates so a configuration change
+    // cannot race into a usable code.
+    let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
+    let current_metadata =
+        auth_center_consumer::console_binding_metadata(&txn, binding_id)
+            .await
+            .map_err(ApiError::internal_generic)?;
+    let Some(current_metadata) = current_metadata else {
+        txn.rollback().await?;
+        return Ok(login_error_with_cookie(
+            &state,
+            "provider_disabled",
+            Some(&cookie_name),
+        ));
+    };
+    if let Some(reason) = console_config_mismatch(
+        &current_metadata,
+        row.settings_config_version,
+        row.provider_config_version,
+        row.binding_config_version,
+    ) {
+        txn.rollback().await?;
+        tracing::warn!(
+            binding_id = %binding_id,
+            reason = %reason,
+            "console auth-center binding configuration changed during token exchange"
+        );
+        return Ok(login_error_with_cookie(&state, reason, Some(&cookie_name)));
+    }
+
     let identity_row = console_auth_center_identity::Entity::find()
         .filter(console_auth_center_identity::Column::BindingId.eq(binding_id))
         .filter(
@@ -1183,9 +1254,10 @@ async fn callback_auth_center(
             console_auth_center_identity::Column::Subject
                 .eq(identity.subject.as_str()),
         )
-        .one(&state.db)
+        .one(&txn)
         .await?;
     let Some(identity_row) = identity_row else {
+        txn.rollback().await?;
         return Ok(login_error_with_cookie(
             &state,
             "not_linked",
@@ -1193,12 +1265,14 @@ async fn callback_auth_center(
         ));
     };
     let account = user::Entity::find_by_id(identity_row.user_id)
-        .one(&state.db)
+        .lock_exclusive()
+        .one(&txn)
         .await?
         .ok_or_else(|| {
             ApiError::Unauthorized("account no longer exists".into())
         })?;
     if account.disabled || !role::is_valid(&account.role) {
+        txn.rollback().await?;
         return Ok(login_error_with_cookie(
             &state,
             "account_disabled",
@@ -1209,7 +1283,7 @@ async fn callback_auth_center(
     let mut ident_active: console_auth_center_identity::ActiveModel =
         identity_row.into();
     ident_active.last_login_at = Set(Some(Utc::now()));
-    ident_active.update(&state.db).await?;
+    ident_active.update(&txn).await?;
 
     let code_value = random_token();
     let code_hash = hash_token(&code_value);
@@ -1219,14 +1293,18 @@ async fn callback_auth_center(
         user_id: Set(account.id),
         binding_id: Set(binding_id),
         identity_id: Set(identity_id),
+        settings_config_version: Set(current_metadata.settings_config_version),
+        provider_config_version: Set(current_metadata.provider_config_version),
+        binding_config_version: Set(current_metadata.binding_config_version),
         token_version: Set(account.token_version),
         redirect_after: Set(row.redirect_after.clone()),
         created_at: Set(now),
         expires_at: Set(now + Duration::seconds(CODE_TTL_SECONDS)),
         used_at: Set(None),
     }
-    .insert(&state.db)
+    .insert(&txn)
     .await?;
+    txn.commit().await?;
     let target = auth_center_callback_target(&code_value);
     Ok(redirect_with_cookie_clear(
         &state,
@@ -1236,34 +1314,56 @@ async fn callback_auth_center(
     ))
 }
 
-async fn complete_auth_center_link(
-    state: &AppState,
+struct AuthCenterLinkRequest<'a> {
     binding_id: Uuid,
     target_user_id: Uuid,
     admin_id: Uuid,
     admin_version: i64,
-    identity: &VerifiedConsoleIdentity,
+    settings_config_version: i64,
+    provider_config_version: i64,
+    binding_config_version: i64,
+    identity: &'a VerifiedConsoleIdentity,
+}
+
+async fn complete_auth_center_link(
+    state: &AppState,
+    request: &AuthCenterLinkRequest<'_>,
 ) -> Result<Result<Uuid, &'static str>, ApiError> {
     let txn = state.db.begin().await?;
     crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
-    let binding =
-        auth_center_consumer::console_binding_metadata(&txn, binding_id)
-            .await
-            .map_err(ApiError::internal_generic)?;
-    if binding.is_none() {
+    let metadata = auth_center_consumer::console_binding_metadata(
+        &txn,
+        request.binding_id,
+    )
+    .await
+    .map_err(ApiError::internal_generic)?;
+    let Some(metadata) = metadata else {
         return Ok(Err("binding_disabled"));
+    };
+    if let Some(reason) = console_config_mismatch(
+        &metadata,
+        request.settings_config_version,
+        request.provider_config_version,
+        request.binding_config_version,
+    ) {
+        return Ok(Err(reason));
     }
-    let admin = user::Entity::find_by_id(admin_id).one(&txn).await?;
+    if request.identity.issuer != metadata.issuer {
+        return Ok(Err("issuer_mismatch"));
+    }
+    let admin = user::Entity::find_by_id(request.admin_id).one(&txn).await?;
     let Some(admin) = admin else {
         return Ok(Err("initiator_missing"));
     };
     if admin.disabled
         || admin.role != role::ADMIN
-        || admin.token_version != admin_version
+        || admin.token_version != request.admin_version
     {
         return Ok(Err("initiator_unauthorized"));
     }
-    let target = user::Entity::find_by_id(target_user_id).one(&txn).await?;
+    let target = user::Entity::find_by_id(request.target_user_id)
+        .one(&txn)
+        .await?;
     let Some(target) = target else {
         return Ok(Err("target_missing"));
     };
@@ -1274,14 +1374,17 @@ async fn complete_auth_center_link(
         return Ok(Err("target_invalid"));
     }
     let existing = console_auth_center_identity::Entity::find()
-        .filter(console_auth_center_identity::Column::BindingId.eq(binding_id))
+        .filter(
+            console_auth_center_identity::Column::BindingId
+                .eq(request.binding_id),
+        )
         .filter(
             console_auth_center_identity::Column::Issuer
-                .eq(identity.issuer.as_str()),
+                .eq(request.identity.issuer.as_str()),
         )
         .filter(
             console_auth_center_identity::Column::Subject
-                .eq(identity.subject.as_str()),
+                .eq(request.identity.subject.as_str()),
         )
         .one(&txn)
         .await?;
@@ -1289,8 +1392,14 @@ async fn complete_auth_center_link(
         return Ok(Err("identity_already_linked"));
     }
     let already_linked = console_auth_center_identity::Entity::find()
-        .filter(console_auth_center_identity::Column::UserId.eq(target_user_id))
-        .filter(console_auth_center_identity::Column::BindingId.eq(binding_id))
+        .filter(
+            console_auth_center_identity::Column::UserId
+                .eq(request.target_user_id),
+        )
+        .filter(
+            console_auth_center_identity::Column::BindingId
+                .eq(request.binding_id),
+        )
         .one(&txn)
         .await?;
     if already_linked.is_some() {
@@ -1298,16 +1407,17 @@ async fn complete_auth_center_link(
     }
     let identity_id = Uuid::new_v4();
     let now = Utc::now();
-    let email_at_link: Option<String> = identity
+    let email_at_link: Option<String> = request
+        .identity
         .email
         .as_deref()
         .map(|value| value.chars().take(320).collect());
     console_auth_center_identity::ActiveModel {
         id: Set(identity_id),
-        user_id: Set(target_user_id),
-        binding_id: Set(binding_id),
-        issuer: Set(identity.issuer.clone()),
-        subject: Set(identity.subject.clone()),
+        user_id: Set(request.target_user_id),
+        binding_id: Set(request.binding_id),
+        issuer: Set(request.identity.issuer.clone()),
+        subject: Set(request.identity.subject.clone()),
         email_at_link: Set(email_at_link),
         created_at: Set(now),
         last_login_at: Set(None),
@@ -1326,12 +1436,19 @@ fn invalid_oidc_code_error() -> ApiError {
 /// Re-validates every state component behind an Auth Center Console code.
 /// The caller must hold the shared Console OIDC policy lock inside a
 /// transaction so unlink/disable operations cannot race the exchange.
-async fn validate_auth_center_code_exchange<C: ConnectionTrait>(
-    conn: &C,
+struct AuthCenterCodeExchange {
     user_id: Uuid,
     binding_id: Uuid,
     identity_id: Uuid,
-    code_token_version: i64,
+    settings_config_version: i64,
+    provider_config_version: i64,
+    binding_config_version: i64,
+    token_version: i64,
+}
+
+async fn validate_auth_center_code_exchange<C: ConnectionTrait>(
+    conn: &C,
+    code: &AuthCenterCodeExchange,
 ) -> Result<user::Model, ApiError> {
     let policy = console_auth_setting::Entity::find_by_id(1)
         .one(conn)
@@ -1340,7 +1457,8 @@ async fn validate_auth_center_code_exchange<C: ConnectionTrait>(
         return Err(invalid_oidc_code_error());
     }
     let metadata = match auth_center_consumer::console_binding_metadata(
-        conn, binding_id,
+        conn,
+        code.binding_id,
     )
     .await
     {
@@ -1348,27 +1466,41 @@ async fn validate_auth_center_code_exchange<C: ConnectionTrait>(
         Ok(None) => return Err(invalid_oidc_code_error()),
         Err(err) => {
             tracing::warn!(
-                binding_id = %binding_id,
+                binding_id = %code.binding_id,
                 error = %sanitize_log_error(&err),
                 "console auth-center code exchange metadata validation failed"
             );
             return Err(invalid_oidc_code_error());
         },
     };
+    if console_config_mismatch(
+        &metadata,
+        code.settings_config_version,
+        code.provider_config_version,
+        code.binding_config_version,
+    )
+    .is_some()
+    {
+        tracing::warn!(
+            binding_id = %code.binding_id,
+            "console auth-center binding configuration changed after code issuance"
+        );
+        return Err(invalid_oidc_code_error());
+    }
     let Some(identity) =
-        console_auth_center_identity::Entity::find_by_id(identity_id)
+        console_auth_center_identity::Entity::find_by_id(code.identity_id)
             .one(conn)
             .await?
     else {
         return Err(invalid_oidc_code_error());
     };
-    if identity.user_id != user_id
-        || identity.binding_id != binding_id
+    if identity.user_id != code.user_id
+        || identity.binding_id != code.binding_id
         || identity.issuer != metadata.issuer
     {
         return Err(invalid_oidc_code_error());
     }
-    let Some(account) = user::Entity::find_by_id(user_id)
+    let Some(account) = user::Entity::find_by_id(code.user_id)
         .lock_exclusive()
         .one(conn)
         .await?
@@ -1377,7 +1509,7 @@ async fn validate_auth_center_code_exchange<C: ConnectionTrait>(
     };
     if account.disabled
         || !role::is_valid(&account.role)
-        || account.token_version != code_token_version
+        || account.token_version != code.token_version
     {
         return Err(invalid_oidc_code_error());
     }
@@ -1423,7 +1555,9 @@ async fn exchange_auth_center_code(
             txn.get_database_backend(),
             "UPDATE console_auth_center_codes SET used_at = now() \
              WHERE code_hash = $1 AND used_at IS NULL AND expires_at > now() \
-             RETURNING user_id, binding_id, identity_id, token_version, redirect_after",
+             RETURNING user_id, binding_id, identity_id, \
+             settings_config_version, provider_config_version, \
+             binding_config_version, token_version, redirect_after",
             [code_hash.into()],
         ),
     )
@@ -1434,26 +1568,26 @@ async fn exchange_auth_center_code(
     };
     let user_id: Uuid = row.try_get("", "user_id")?;
     let binding_id: Uuid = row.try_get("", "binding_id")?;
-    let identity_id: Uuid = row.try_get("", "identity_id")?;
-    let code_token_version: i64 = row.try_get("", "token_version")?;
     let redirect_after: String = row.try_get("", "redirect_after")?;
-    let account = match validate_auth_center_code_exchange(
-        &txn,
+    let code_exchange = AuthCenterCodeExchange {
         user_id,
         binding_id,
-        identity_id,
-        code_token_version,
-    )
-    .await
-    {
-        Ok(account) => account,
-        Err(err) => {
-            // Persist the one-time consumption on failure so re-linking or
-            // re-enabling later cannot revive an already redeemed code.
-            txn.commit().await?;
-            return Err(err);
-        },
+        identity_id: row.try_get("", "identity_id")?,
+        settings_config_version: row.try_get("", "settings_config_version")?,
+        provider_config_version: row.try_get("", "provider_config_version")?,
+        binding_config_version: row.try_get("", "binding_config_version")?,
+        token_version: row.try_get("", "token_version")?,
     };
+    let account =
+        match validate_auth_center_code_exchange(&txn, &code_exchange).await {
+            Ok(account) => account,
+            Err(err) => {
+                // Persist the one-time consumption on failure so re-linking or
+                // re-enabling later cannot revive an already redeemed code.
+                txn.commit().await?;
+                return Err(err);
+            },
+        };
     let mut tokens = match issue_tokens(state, account) {
         Ok(tokens) => tokens,
         Err(err) => {
@@ -1992,6 +2126,7 @@ mod pg_tests {
         console_auth_center_code, console_auth_center_state, console_oidc_code,
         console_oidc_provider, console_role_mapping, console_user_identity,
     };
+    use axum::http::StatusCode;
     use sea_orm::{ActiveModelTrait, ConnectionTrait, Database, EntityTrait};
     use sea_orm_migration::MigratorTrait;
     use serde_json::json;
@@ -2366,6 +2501,81 @@ mod pg_tests {
         id
     }
 
+    async fn current_console_versions(
+        db: &sea_orm::DatabaseConnection,
+        binding_id: uuid::Uuid,
+    ) -> (i64, i64, i64) {
+        let settings = auth_center_setting::Entity::find_by_id(1)
+            .one(db)
+            .await
+            .unwrap()
+            .expect("settings exist");
+        let binding = auth_provider_binding::Entity::find_by_id(binding_id)
+            .one(db)
+            .await
+            .unwrap()
+            .expect("binding exists");
+        let provider = auth_provider::Entity::find_by_id(binding.provider_id)
+            .one(db)
+            .await
+            .unwrap()
+            .expect("provider exists");
+        (
+            settings.config_version,
+            provider.config_version,
+            binding.config_version,
+        )
+    }
+
+    async fn complete_link_with_current_versions(
+        state: &AppState,
+        binding_id: uuid::Uuid,
+        target_user_id: uuid::Uuid,
+        admin_id: uuid::Uuid,
+        admin_version: i64,
+        identity: &VerifiedConsoleIdentity,
+    ) -> Result<Result<uuid::Uuid, &'static str>, ApiError> {
+        let (
+            settings_config_version,
+            provider_config_version,
+            binding_config_version,
+        ) = current_console_versions(&state.db, binding_id).await;
+        let request = AuthCenterLinkRequest {
+            binding_id,
+            target_user_id,
+            admin_id,
+            admin_version,
+            settings_config_version,
+            provider_config_version,
+            binding_config_version,
+            identity,
+        };
+        complete_auth_center_link(state, &request).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn console_link_request<'a>(
+        binding_id: uuid::Uuid,
+        target_user_id: uuid::Uuid,
+        admin_id: uuid::Uuid,
+        admin_version: i64,
+        identity: &'a VerifiedConsoleIdentity,
+        settings_version: i64,
+        provider_version: i64,
+        binding_version: i64,
+    ) -> AuthCenterLinkRequest<'a> {
+        AuthCenterLinkRequest {
+            binding_id,
+            target_user_id,
+            admin_id,
+            admin_version,
+            settings_config_version: settings_version,
+            provider_config_version: provider_version,
+            binding_config_version: binding_version,
+            identity,
+        }
+    }
+
     async fn insert_auth_center_code(
         db: &sea_orm::DatabaseConnection,
         code: &str,
@@ -2377,11 +2587,19 @@ mod pg_tests {
     ) -> String {
         let now = Utc::now();
         let code_hash = hash_token(code);
+        let (
+            settings_config_version,
+            provider_config_version,
+            binding_config_version,
+        ) = current_console_versions(db, binding_id).await;
         console_auth_center_code::ActiveModel {
             code_hash: Set(code_hash.clone()),
             user_id: Set(user_id),
             binding_id: Set(binding_id),
             identity_id: Set(identity_id),
+            settings_config_version: Set(settings_config_version),
+            provider_config_version: Set(provider_config_version),
+            binding_config_version: Set(binding_config_version),
             token_version: Set(token_version),
             redirect_after: Set(redirect_after.into()),
             created_at: Set(now),
@@ -2915,25 +3133,45 @@ mod pg_tests {
         let identity_b = identity.clone();
         let task_a = tokio::spawn(async move {
             barrier_a.wait().await;
+            let (
+                settings_config_version,
+                provider_config_version,
+                binding_config_version,
+            ) = current_console_versions(&state_a.db, binding_id).await;
             complete_auth_center_link(
                 &state_a,
-                binding_id,
-                target_a.id,
-                admin.id,
-                admin.token_version,
-                &identity_a,
+                &AuthCenterLinkRequest {
+                    binding_id,
+                    target_user_id: target_a.id,
+                    admin_id: admin.id,
+                    admin_version: admin.token_version,
+                    settings_config_version,
+                    provider_config_version,
+                    binding_config_version,
+                    identity: &identity_a,
+                },
             )
             .await
         });
         let task_b = tokio::spawn(async move {
             barrier_b.wait().await;
+            let (
+                settings_config_version,
+                provider_config_version,
+                binding_config_version,
+            ) = current_console_versions(&state_b.db, binding_id).await;
             complete_auth_center_link(
                 &state_b,
-                binding_id,
-                target_b.id,
-                admin.id,
-                admin.token_version,
-                &identity_b,
+                &AuthCenterLinkRequest {
+                    binding_id,
+                    target_user_id: target_b.id,
+                    admin_id: admin.id,
+                    admin_version: admin.token_version,
+                    settings_config_version,
+                    provider_config_version,
+                    binding_config_version,
+                    identity: &identity_b,
+                },
             )
             .await
         });
@@ -3074,7 +3312,7 @@ mod pg_tests {
             claims: json!({"sub": "sub-1"}),
         };
         assert_eq!(
-            complete_auth_center_link(
+            complete_link_with_current_versions(
                 &state,
                 binding_id,
                 target.id,
@@ -3086,7 +3324,7 @@ mod pg_tests {
             .unwrap(),
             Err("initiator_unauthorized")
         );
-        let created_id = complete_auth_center_link(
+        let created_id = complete_link_with_current_versions(
             &state,
             binding_id,
             target.id,
@@ -3104,7 +3342,7 @@ mod pg_tests {
             .is_some());
         let other = seed_user(&db, role::VIEWER, false, 0).await;
         assert_eq!(
-            complete_auth_center_link(
+            complete_link_with_current_versions(
                 &state,
                 binding_id,
                 other.id,
@@ -3125,7 +3363,7 @@ mod pg_tests {
             claims: json!({"sub": "sub-2"}),
         };
         assert_eq!(
-            complete_auth_center_link(
+            complete_link_with_current_versions(
                 &state,
                 binding_id,
                 disabled_target.id,
@@ -3143,7 +3381,7 @@ mod pg_tests {
         admin_active.updated_at = Set(Utc::now());
         let admin = admin_active.update(&db).await.unwrap();
         assert_eq!(
-            complete_auth_center_link(
+            complete_link_with_current_versions(
                 &state,
                 binding_id,
                 other.id,
@@ -3157,7 +3395,7 @@ mod pg_tests {
         );
         let demoted_admin = seed_user(&db, role::VIEWER, false, 0).await;
         assert_eq!(
-            complete_auth_center_link(
+            complete_link_with_current_versions(
                 &state,
                 binding_id,
                 other.id,
@@ -3171,7 +3409,7 @@ mod pg_tests {
         );
         let disabled_admin = seed_user(&db, role::ADMIN, true, 0).await;
         assert_eq!(
-            complete_auth_center_link(
+            complete_link_with_current_versions(
                 &state,
                 binding_id,
                 other.id,
@@ -3186,11 +3424,19 @@ mod pg_tests {
         // S3: exchange returns the server-side redirect_after and is single-use.
         let code_value = "console-code-s3";
         let code_hash = hash_token(code_value);
+        let (
+            settings_config_version,
+            provider_config_version,
+            binding_config_version,
+        ) = current_console_versions(&db, binding_id).await;
         console_auth_center_code::ActiveModel {
             code_hash: Set(code_hash.clone()),
             user_id: Set(target.id),
             binding_id: Set(binding_id),
             identity_id: Set(created_id),
+            settings_config_version: Set(settings_config_version),
+            provider_config_version: Set(provider_config_version),
+            binding_config_version: Set(binding_config_version),
             token_version: Set(target.token_version),
             redirect_after: Set("/sites?tab=1".into()),
             created_at: Set(now),
@@ -3232,7 +3478,7 @@ mod pg_tests {
         .await
         .unwrap();
         assert_eq!(
-            complete_auth_center_link(
+            complete_link_with_current_versions(
                 &state,
                 binding_id,
                 other.id,
@@ -3263,6 +3509,9 @@ mod pg_tests {
             console_auth_center_state::ActiveModel {
                 state_hash: Set(hash.clone()),
                 binding_id: Set(binding_id),
+                settings_config_version: Set(1),
+                provider_config_version: Set(1),
+                binding_config_version: Set(1),
                 nonce: Set("nonce".into()),
                 pkce_verifier: Set("enc:v1:dummy".into()),
                 redirect_after: Set("/dashboard".into()),
@@ -3295,5 +3544,938 @@ mod pg_tests {
             .await
             .unwrap();
         assert_eq!(remaining.len(), 4);
+    }
+    static AUTH_CENTER_STUB_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    const CONSOLE_CENTER_TEST_KEY: &str =
+        include_str!("../../tests/fixtures/oidc_test_key.txt");
+    const CONSOLE_CENTER_TEST_JWKS: &str =
+        include_str!("../../tests/fixtures/oidc_test_jwks.json");
+
+    struct TestEnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl TestEnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for TestEnvGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = self.previous.take() {
+                std::env::set_var(self.key, previous);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TokenHookTarget {
+        Binding,
+        Provider,
+        SettingsIssuer,
+    }
+
+    #[derive(Clone)]
+    struct TokenHook {
+        db: sea_orm::DatabaseConnection,
+        binding_id: uuid::Uuid,
+        provider_id: uuid::Uuid,
+        target: TokenHookTarget,
+    }
+
+    #[derive(Clone)]
+    struct CenterStubState {
+        issuer: String,
+        client_id: String,
+        nonces: Arc<std::sync::Mutex<HashMap<String, String>>>,
+        hook: Arc<std::sync::Mutex<Option<TokenHook>>>,
+    }
+
+    async fn stub_center_token(
+        stub: CenterStubState,
+        form: HashMap<String, String>,
+    ) -> Json<Value> {
+        let code = form.get("code").cloned().unwrap_or_default();
+        let nonce = stub
+            .nonces
+            .lock()
+            .unwrap()
+            .remove(&code)
+            .unwrap_or_default();
+        let now = Utc::now();
+        let mut header =
+            jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some("test-key".into());
+        let claims = json!({
+            "iss": stub.issuer,
+            "sub": "alice",
+            "aud": stub.client_id,
+            "azp": stub.client_id,
+            "iat": now.timestamp(),
+            "exp": (now + Duration::minutes(5)).timestamp(),
+            "nonce": nonce,
+            "email": "alice@example.com",
+            "email_verified": true,
+            "name": "Alice Example",
+        });
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(
+            CONSOLE_CENTER_TEST_KEY.as_bytes(),
+        )
+        .unwrap();
+        let id_token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+        let hook = stub.hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            let sql = match hook.target {
+                TokenHookTarget::Binding => format!(
+                    "UPDATE auth_provider_bindings \
+                     SET config_version = config_version + 1 \
+                     WHERE id = '{}'",
+                    hook.binding_id
+                ),
+                TokenHookTarget::Provider => format!(
+                    "UPDATE auth_providers \
+                     SET config_version = config_version + 1 \
+                     WHERE id = '{}'",
+                    hook.provider_id
+                ),
+                TokenHookTarget::SettingsIssuer => {
+                    "UPDATE auth_center_settings \
+                     SET config_version = config_version + 1, \
+                     public_url = 'https://rotated-console.test' \
+                     WHERE id = 1"
+                        .to_string()
+                },
+            };
+            hook.db.execute_unprepared(&sql).await.unwrap();
+        }
+        Json(json!({
+            "access_token": "stub-access",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "id_token": id_token,
+        }))
+    }
+
+    async fn stub_center_fallback(
+        axum::extract::State(stub): axum::extract::State<CenterStubState>,
+        request: axum::extract::Request,
+    ) -> Response {
+        let method = request.method().clone();
+        let path = request.uri().path().to_string();
+        if method == axum::http::Method::GET
+            && path == "/auth-center/oauth2/jwks"
+        {
+            return (
+                [(header::CONTENT_TYPE, "application/json")],
+                CONSOLE_CENTER_TEST_JWKS,
+            )
+                .into_response();
+        }
+        if method == axum::http::Method::POST
+            && path == "/auth-center/oauth2/token"
+        {
+            let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let form: HashMap<String, String> =
+                url::form_urlencoded::parse(&body).into_owned().collect();
+            return stub_center_token(stub, form).await.into_response();
+        }
+        (StatusCode::NOT_FOUND, "not found").into_response()
+    }
+
+    async fn spawn_center_stub(
+        issuer: &str,
+        client_id: &str,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<HashMap<String, String>>>,
+        Arc<std::sync::Mutex<Option<TokenHook>>>,
+    ) {
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let nonces = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let hook = Arc::new(std::sync::Mutex::new(None));
+        let stub = CenterStubState {
+            issuer: issuer.to_string(),
+            client_id: client_id.to_string(),
+            nonces: nonces.clone(),
+            hook: hook.clone(),
+        };
+        let app = axum::Router::new()
+            .fallback(stub_center_fallback)
+            .with_state(stub);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("127.0.0.1:{}", addr.port()), nonces, hook)
+    }
+
+    async fn enable_console_center_settings(db: &sea_orm::DatabaseConnection) {
+        let now = Utc::now();
+        let settings = auth_center_setting::Entity::find_by_id(1)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active: auth_center_setting::ActiveModel = settings.into();
+        active.enabled = Set(true);
+        active.public_url = Set("https://console.test".into());
+        active.master_secret = Set("legacy-master".into());
+        active.private_key_der_b64 = Set("legacy-key".into());
+        active.jwk_x = Set("x".into());
+        active.jwk_y = Set("y".into());
+        active.kid = Set("kid".into());
+        active.updated_at = Set(now);
+        active.update(db).await.unwrap();
+        db.execute_unprepared(
+            "UPDATE console_auth_settings SET oidc_enabled = true WHERE id = 1",
+        )
+        .await
+        .unwrap();
+    }
+
+    fn state_cookie_header_from_response(
+        headers: &HeaderMap,
+        state_value: &str,
+    ) -> String {
+        for value in headers.get_all(header::SET_COOKIE) {
+            let raw = value.to_str().unwrap();
+            let cookie = raw.split(';').next().unwrap_or_default();
+            if cookie.ends_with(&format!("={state_value}")) {
+                return cookie.to_string();
+            }
+        }
+        panic!("state cookie for value not found");
+    }
+
+    async fn begin_console_login_flow(
+        state: &AppState,
+        binding_id: uuid::Uuid,
+        code: &str,
+        nonces: &Arc<std::sync::Mutex<HashMap<String, String>>>,
+    ) -> (String, HeaderMap) {
+        let response = start_auth_center_login(
+            state.clone(),
+            HeaderMap::new(),
+            binding_id,
+            StartQuery {
+                next: Some("/sites".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(response.status().is_redirection());
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let url = url::Url::parse(location).unwrap();
+        let query: HashMap<String, String> =
+            url.query_pairs().into_owned().collect();
+        let state_value = query.get("state").unwrap().clone();
+        let nonce = query.get("nonce").unwrap().clone();
+        nonces.lock().unwrap().insert(code.to_string(), nonce);
+        let cookie =
+            state_cookie_header_from_response(response.headers(), &state_value);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
+        (state_value, headers)
+    }
+
+    async fn begin_console_link_flow(
+        state: &AppState,
+        admin_id: uuid::Uuid,
+        target_user_id: uuid::Uuid,
+        binding_id: uuid::Uuid,
+        code: &str,
+        nonces: &Arc<std::sync::Mutex<HashMap<String, String>>>,
+    ) -> (String, HeaderMap) {
+        let response = start_auth_center_link_response(
+            state,
+            admin_id,
+            target_user_id,
+            binding_id,
+            &HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers().clone();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let url = url::Url::parse(body["url"].as_str().unwrap()).unwrap();
+        let query: HashMap<String, String> =
+            url.query_pairs().into_owned().collect();
+        let state_value = query.get("state").unwrap().clone();
+        let nonce = query.get("nonce").unwrap().clone();
+        nonces.lock().unwrap().insert(code.to_string(), nonce);
+        let cookie = state_cookie_header_from_response(&headers, &state_value);
+        let mut callback_headers = HeaderMap::new();
+        callback_headers
+            .insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
+        (state_value, callback_headers)
+    }
+
+    async fn call_console_center_callback(
+        state: &AppState,
+        binding_id: uuid::Uuid,
+        code: &str,
+        state_value: &str,
+        headers: &HeaderMap,
+    ) -> Response {
+        callback_auth_center(
+            state.clone(),
+            binding_id,
+            CallbackQuery {
+                code: Some(code.to_string()),
+                state: Some(state_value.to_string()),
+                error: None,
+                error_description: None,
+            },
+            headers.clone(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn response_location(response: &Response) -> String {
+        response
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn count_console_codes(db: &sea_orm::DatabaseConnection) -> usize {
+        console_auth_center_code::Entity::find()
+            .all(db)
+            .await
+            .unwrap()
+            .len()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PINGWAF_TEST_DATABASE_URL pointing at a throwaway PostgreSQL"]
+    async fn console_auth_center_flow_and_code_bind_config_versions() {
+        let _serial = AUTH_CENTER_STUB_LOCK.lock().await;
+        let (db, state) = test_state().await;
+        reset_console_auth_rows(&db).await;
+        enable_console_center_settings(&db).await;
+        let _secret =
+            TestEnvGuard::set("PINGWAF_SECRET_KEY", "p2b-test-secret-key");
+        let binding_id = uuid::Uuid::new_v4();
+        seed_binding(&db, binding_id, "flow-binding").await;
+        let binding = auth_provider_binding::Entity::find_by_id(binding_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let provider_id = binding.provider_id;
+        let target = seed_user(&db, role::VIEWER, false, 0).await;
+        let identity_id = insert_auth_center_identity(
+            &db,
+            target.id,
+            binding_id,
+            "https://console.test/auth-center",
+            "alice",
+        )
+        .await;
+        let client_id = crate::auth_center::runtime::client_id_for_binding(
+            "console", binding_id,
+        );
+        let (addr, nonces, hook) =
+            spawn_center_stub("https://console.test/auth-center", &client_id)
+                .await;
+        let _addr = TestEnvGuard::set("PINGWAF_AUTH_CENTER_ADDR", &addr);
+
+        // Normal login: start -> upstream token -> Console code -> exchange.
+        let (state_value, callback_headers) =
+            begin_console_login_flow(&state, binding_id, "code-ok", &nonces)
+                .await;
+        let response = call_console_center_callback(
+            &state,
+            binding_id,
+            "code-ok",
+            &state_value,
+            &callback_headers,
+        )
+        .await;
+        let location = response_location(&response);
+        assert!(
+            location.starts_with("/login/oidc/callback?code="),
+            "{location}"
+        );
+        let callback_url =
+            url::Url::parse(&format!("https://console.test{location}"))
+                .unwrap();
+        let callback_query: HashMap<String, String> =
+            callback_url.query_pairs().into_owned().collect();
+        let code = callback_query.get("code").unwrap().clone();
+        let exchanged =
+            exchange_auth_center_code(&state, &None, &HeaderMap::new(), &code)
+                .await
+                .unwrap()
+                .expect("normal login code should exchange");
+        assert_eq!(exchanged.redirect_after.as_deref(), Some("/sites"));
+        let code_row =
+            console_auth_center_code::Entity::find_by_id(hash_token(&code))
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+        let (settings_ver, provider_ver, binding_ver) =
+            current_console_versions(&db, binding_id).await;
+        assert_eq!(code_row.settings_config_version, settings_ver);
+        assert_eq!(code_row.provider_config_version, provider_ver);
+        assert_eq!(code_row.binding_config_version, binding_ver);
+
+        // Configuration changes after login start invalidate old states.
+        for (label, sql, expected_reason) in [
+            (
+                "binding",
+                format!(
+                    "UPDATE auth_provider_bindings \
+                     SET config_version = config_version + 1 WHERE id = '{binding_id}'"
+                ),
+                "binding_config_changed",
+            ),
+            (
+                "provider",
+                format!(
+                    "UPDATE auth_providers \
+                     SET config_version = config_version + 1 WHERE id = '{provider_id}'"
+                ),
+                "provider_config_changed",
+            ),
+            (
+                "settings",
+                "UPDATE auth_center_settings \
+                 SET config_version = config_version + 1, \
+                 public_url = 'https://rotated-console.test' WHERE id = 1"
+                    .to_string(),
+                "settings_config_changed",
+            ),
+        ] {
+            let code = format!("stale-{label}");
+            let (state_value, callback_headers) =
+                begin_console_login_flow(&state, binding_id, &code, &nonces)
+                    .await;
+            db.execute_unprepared(&sql).await.unwrap();
+            let before = count_console_codes(&db).await;
+            let response = call_console_center_callback(
+                &state,
+                binding_id,
+                &code,
+                &state_value,
+                &callback_headers,
+            )
+            .await;
+            let location = response_location(&response);
+            assert!(
+                location.contains(&format!("reason={expected_reason}")),
+                "{label}: {location}"
+            );
+            assert_eq!(count_console_codes(&db).await, before);
+            assert!(console_auth_center_state::Entity::find_by_id(
+                hash_token(&state_value)
+            )
+            .one(&db)
+            .await
+            .unwrap()
+            .is_none());
+            if label == "settings" {
+                db.execute_unprepared(
+                    "UPDATE auth_center_settings \
+                     SET public_url = 'https://console.test' WHERE id = 1",
+                )
+                .await
+                .unwrap();
+            }
+        }
+
+        // Provider/binding/settings change after the upstream ID token was
+        // issued but before the Console code row is created must fail closed.
+        for (target, expected_reason) in [
+            (TokenHookTarget::Binding, "binding_config_changed"),
+            (TokenHookTarget::Provider, "provider_config_changed"),
+            (TokenHookTarget::SettingsIssuer, "settings_config_changed"),
+        ] {
+            let code = format!("late-{:?}", target);
+            let (state_value, callback_headers) =
+                begin_console_login_flow(&state, binding_id, &code, &nonces)
+                    .await;
+            *hook.lock().unwrap() = Some(TokenHook {
+                db: db.clone(),
+                binding_id,
+                provider_id,
+                target,
+            });
+            let before = count_console_codes(&db).await;
+            let response = call_console_center_callback(
+                &state,
+                binding_id,
+                &code,
+                &state_value,
+                &callback_headers,
+            )
+            .await;
+            *hook.lock().unwrap() = None;
+            let location = response_location(&response);
+            assert!(
+                location.contains(&format!("reason={expected_reason}")),
+                "{target:?}: {location}"
+            );
+            assert_eq!(count_console_codes(&db).await, before);
+            assert!(console_auth_center_state::Entity::find_by_id(hash_token(
+                &state_value
+            ))
+            .one(&db)
+            .await
+            .unwrap()
+            .is_none());
+            if target == TokenHookTarget::SettingsIssuer {
+                db.execute_unprepared(
+                    "UPDATE auth_center_settings \
+                     SET public_url = 'https://console.test' WHERE id = 1",
+                )
+                .await
+                .unwrap();
+            }
+        }
+
+        // Code issued, then configuration changes before exchange: consume
+        // and reject, and re-enabling cannot revive the old code.
+        for (label, sql) in [
+            (
+                "binding",
+                format!(
+                    "UPDATE auth_provider_bindings \
+                     SET config_version = config_version + 1 WHERE id = '{binding_id}'"
+                ),
+            ),
+            (
+                "provider",
+                format!(
+                    "UPDATE auth_providers \
+                     SET config_version = config_version + 1 WHERE id = '{provider_id}'"
+                ),
+            ),
+            (
+                "settings",
+                "UPDATE auth_center_settings \
+                 SET config_version = config_version + 1 WHERE id = 1"
+                    .to_string(),
+            ),
+        ] {
+            let code = format!("code-change-{label}");
+            let token_version = fresh_user(&db, target.id).await.token_version;
+            let code_hash = insert_auth_center_code(
+                &db,
+                &code,
+                target.id,
+                binding_id,
+                identity_id,
+                token_version,
+                "/dashboard",
+            )
+            .await;
+            db.execute_unprepared(&sql).await.unwrap();
+            assert!(
+                exchange_auth_center_code(
+                    &state,
+                    &None,
+                    &HeaderMap::new(),
+                    &code,
+                )
+                .await
+                .is_err(),
+                "{label}: old code must be rejected after config change"
+            );
+            let used = console_auth_center_code::Entity::find_by_id(code_hash)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(used.used_at.is_some());
+            assert!(exchange_auth_center_code(
+                &state,
+                &None,
+                &HeaderMap::new(),
+                &code,
+            )
+            .await
+            .unwrap()
+            .is_none());
+        }
+
+        // Disable/re-enable with version bumps must not revive an old code.
+        let revive_code = "code-revive";
+        let token_version = fresh_user(&db, target.id).await.token_version;
+        let revive_hash = insert_auth_center_code(
+            &db,
+            revive_code,
+            target.id,
+            binding_id,
+            identity_id,
+            token_version,
+            "/dashboard",
+        )
+        .await;
+        db.execute_unprepared(&format!(
+            "UPDATE auth_provider_bindings \
+             SET enabled = false, config_version = config_version + 1 \
+             WHERE id = '{binding_id}'"
+        ))
+        .await
+        .unwrap();
+        assert!(exchange_auth_center_code(
+            &state,
+            &None,
+            &HeaderMap::new(),
+            revive_code,
+        )
+        .await
+        .is_err());
+        db.execute_unprepared(&format!(
+            "UPDATE auth_provider_bindings \
+             SET enabled = true, config_version = config_version + 1 \
+             WHERE id = '{binding_id}'"
+        ))
+        .await
+        .unwrap();
+        assert!(exchange_auth_center_code(
+            &state,
+            &None,
+            &HeaderMap::new(),
+            revive_code,
+        )
+        .await
+        .unwrap()
+        .is_none());
+        let revive_row =
+            console_auth_center_code::Entity::find_by_id(revive_hash)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(revive_row.used_at.is_some());
+
+        // Legacy Console OIDC code exchange remains functional while the
+        // Auth Center consumer is enabled.
+        let legacy_now = Utc::now();
+        console_oidc_code::ActiveModel {
+            code_hash: Set(hash_token("legacy-enabled-code")),
+            user_id: Set(target.id),
+            provider_id: Set(None),
+            created_at: Set(legacy_now),
+            expires_at: Set(legacy_now + Duration::minutes(1)),
+            used_at: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let legacy_tokens = exchange(
+            State(state.clone()),
+            None,
+            HeaderMap::new(),
+            Json(ExchangeRequest {
+                code: "legacy-enabled-code".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(legacy_tokens.0.user.id, target.id);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PINGWAF_TEST_DATABASE_URL pointing at a throwaway PostgreSQL"]
+    async fn console_auth_center_link_rejects_issuer_and_config_changes() {
+        let _serial = AUTH_CENTER_STUB_LOCK.lock().await;
+        let (db, state) = test_state().await;
+        reset_console_auth_rows(&db).await;
+        enable_console_center_settings(&db).await;
+        let _secret =
+            TestEnvGuard::set("PINGWAF_SECRET_KEY", "p2b-test-secret-key");
+        let binding_id = uuid::Uuid::new_v4();
+        seed_binding(&db, binding_id, "link-binding").await;
+        let binding = auth_provider_binding::Entity::find_by_id(binding_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let provider_id = binding.provider_id;
+        let admin = seed_user(&db, role::ADMIN, false, 0).await;
+        let target = seed_user(&db, role::VIEWER, false, 0).await;
+        let client_id = crate::auth_center::runtime::client_id_for_binding(
+            "console", binding_id,
+        );
+        let (addr, nonces, hook) =
+            spawn_center_stub("https://console.test/auth-center", &client_id)
+                .await;
+        let _addr = TestEnvGuard::set("PINGWAF_AUTH_CENTER_ADDR", &addr);
+
+        let good_identity = VerifiedConsoleIdentity {
+            issuer: "https://console.test/auth-center".into(),
+            subject: "alice".into(),
+            email: Some("alice@example.com".into()),
+            name: None,
+            claims: json!({"sub": "alice"}),
+        };
+        let bad_identity = VerifiedConsoleIdentity {
+            issuer: "https://other.example/auth-center".into(),
+            ..good_identity.clone()
+        };
+        let (settings_ver, provider_ver, binding_ver) =
+            current_console_versions(&db, binding_id).await;
+        let bad_request = console_link_request(
+            binding_id,
+            target.id,
+            admin.id,
+            admin.token_version,
+            &bad_identity,
+            settings_ver,
+            provider_ver,
+            binding_ver,
+        );
+        assert_eq!(
+            complete_auth_center_link(&state, &bad_request)
+                .await
+                .unwrap(),
+            Err("issuer_mismatch")
+        );
+        let mut request = console_link_request(
+            binding_id,
+            target.id,
+            admin.id,
+            admin.token_version,
+            &good_identity,
+            settings_ver - 1,
+            provider_ver,
+            binding_ver,
+        );
+        assert_eq!(
+            complete_auth_center_link(&state, &request).await.unwrap(),
+            Err("settings_config_changed")
+        );
+        request = console_link_request(
+            binding_id,
+            target.id,
+            admin.id,
+            admin.token_version,
+            &good_identity,
+            settings_ver,
+            provider_ver - 1,
+            binding_ver,
+        );
+        assert_eq!(
+            complete_auth_center_link(&state, &request).await.unwrap(),
+            Err("provider_config_changed")
+        );
+        request = console_link_request(
+            binding_id,
+            target.id,
+            admin.id,
+            admin.token_version,
+            &good_identity,
+            settings_ver,
+            provider_ver,
+            binding_ver - 1,
+        );
+        assert_eq!(
+            complete_auth_center_link(&state, &request).await.unwrap(),
+            Err("binding_config_changed")
+        );
+
+        assert_eq!(
+            console_auth_center_identity::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Normal link success through the callback endpoint.
+        let (state_value, callback_headers) = begin_console_link_flow(
+            &state, admin.id, target.id, binding_id, "link-ok", &nonces,
+        )
+        .await;
+        let response = call_console_center_callback(
+            &state,
+            binding_id,
+            "link-ok",
+            &state_value,
+            &callback_headers,
+        )
+        .await;
+        assert_eq!(
+            response_location(&response),
+            "/admin-auth?tab=users&linked=1"
+        );
+        let linked = console_auth_center_identity::Entity::find()
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].issuer, "https://console.test/auth-center");
+
+        // Binding change after link start fails and leaves no identity.
+        let target_binding = seed_user(&db, role::VIEWER, false, 0).await;
+        let (state_value, callback_headers) = begin_console_link_flow(
+            &state,
+            admin.id,
+            target_binding.id,
+            binding_id,
+            "link-stale-binding",
+            &nonces,
+        )
+        .await;
+        db.execute_unprepared(&format!(
+            "UPDATE auth_provider_bindings \
+             SET config_version = config_version + 1 WHERE id = '{binding_id}'"
+        ))
+        .await
+        .unwrap();
+        let response = call_console_center_callback(
+            &state,
+            binding_id,
+            "link-stale-binding",
+            &state_value,
+            &callback_headers,
+        )
+        .await;
+        assert!(response_location(&response)
+            .contains("reason=binding_config_changed"));
+        assert_eq!(
+            console_auth_center_identity::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(console_auth_center_state::Entity::find_by_id(hash_token(
+            &state_value
+        ))
+        .one(&db)
+        .await
+        .unwrap()
+        .is_none());
+
+        // Issuer (settings public_url) change after link start fails.
+        let target_issuer = seed_user(&db, role::VIEWER, false, 0).await;
+        let (state_value, callback_headers) = begin_console_link_flow(
+            &state,
+            admin.id,
+            target_issuer.id,
+            binding_id,
+            "link-stale-issuer",
+            &nonces,
+        )
+        .await;
+        db.execute_unprepared(
+            "UPDATE auth_center_settings \
+             SET config_version = config_version + 1, \
+             public_url = 'https://rotated-console.test' WHERE id = 1",
+        )
+        .await
+        .unwrap();
+        let response = call_console_center_callback(
+            &state,
+            binding_id,
+            "link-stale-issuer",
+            &state_value,
+            &callback_headers,
+        )
+        .await;
+        assert!(response_location(&response)
+            .contains("reason=settings_config_changed"));
+        assert_eq!(
+            console_auth_center_identity::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        db.execute_unprepared(
+            "UPDATE auth_center_settings \
+             SET public_url = 'https://console.test' WHERE id = 1",
+        )
+        .await
+        .unwrap();
+
+        // Config change after upstream ID token issuance but before the link
+        // transaction must be rejected with no identity mapping created.
+        for (target_kind, expected_location) in [
+            (
+                TokenHookTarget::Binding,
+                "/admin-auth?tab=users&link_failed=1",
+            ),
+            (
+                TokenHookTarget::SettingsIssuer,
+                "/admin-auth?tab=users&link_failed=1",
+            ),
+        ] {
+            let fresh_target = seed_user(&db, role::VIEWER, false, 0).await;
+            let code = format!("link-late-{:?}", target_kind);
+            let (state_value, callback_headers) = begin_console_link_flow(
+                &state,
+                admin.id,
+                fresh_target.id,
+                binding_id,
+                &code,
+                &nonces,
+            )
+            .await;
+            *hook.lock().unwrap() = Some(TokenHook {
+                db: db.clone(),
+                binding_id,
+                provider_id,
+                target: target_kind,
+            });
+            let response = call_console_center_callback(
+                &state,
+                binding_id,
+                &code,
+                &state_value,
+                &callback_headers,
+            )
+            .await;
+            *hook.lock().unwrap() = None;
+            assert_eq!(response_location(&response), expected_location);
+            assert_eq!(
+                console_auth_center_identity::Entity::find()
+                    .all(&db)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            if target_kind == TokenHookTarget::SettingsIssuer {
+                db.execute_unprepared(
+                    "UPDATE auth_center_settings \
+                     SET public_url = 'https://console.test' WHERE id = 1",
+                )
+                .await
+                .unwrap();
+            }
+        }
     }
 }

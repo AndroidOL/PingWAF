@@ -138,9 +138,15 @@ Console cookie, rejects duplicate names and is limited to 5 active flows per
 browser. In-process token/JWKS calls are restricted to the explicit loopback
 `PINGWAF_AUTH_CENTER_ADDR` (no DNS, no user-provided URL, no proxies or
 redirects) while ID tokens are validated against the public auth-center issuer.
-OIDC-only Console policy changes and changes that can invalidate the last valid
-administrator authentication path (Auth Center settings/provider/binding, legacy
-provider, identity link/unlink, user disable/demotion) share one PostgreSQL
+Console Auth Center login/link states bind the settings, provider and binding
+`config_version` values from start time, and the one-time Console code binds the
+versions current after token exchange; callbacks and code exchange reject and
+consume stale state/code (disable/re-enable bumps versions, so old rows cannot
+be revived), and administrator linking rejects an ID token whose issuer differs
+from the current Auth Center metadata issuer. OIDC-only Console policy changes
+and changes that can invalidate the last valid administrator authentication
+path (Auth Center settings/provider/binding, legacy provider, identity
+link/unlink, user disable/demotion) share one PostgreSQL
 advisory transaction lock and re-check the invariant before commit, keeping the
 local break-glass administrator mandatory. Console logout still clears only
 local Console tokens and does not end the auth-center or upstream IdP session.

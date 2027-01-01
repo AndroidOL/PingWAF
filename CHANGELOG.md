@@ -57,7 +57,11 @@ verbatim for reference and attribution, and is not maintained here.
   lock guarding OIDC-only policy changes and any change that could remove the
   last valid Console administrator authentication path (including breaking
   glass). A UUID colliding between a legacy Console provider and an auth-center
-  binding is rejected.
+  binding is rejected. Console Auth Center login/link states, post-exchange
+  Console codes, callbacks, code exchange and administrator linking bind and
+  re-check settings/provider/binding configuration versions (issuer changes and
+  disable/re-enable cannot revive old state or codes), and linking rejects an
+  ID token whose issuer no longer matches the current Auth Center issuer.
 
 - **Trusted-proxy ranges covering every address are refused.** A site's
   reverse-proxy trust range of `0.0.0.0/0`, `::/0` (or the IPv4-mapped

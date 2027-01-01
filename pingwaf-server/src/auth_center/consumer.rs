@@ -41,6 +41,10 @@ pub struct ConsoleBindingMetadata {
     pub issuer: String,
     pub client_id: String,
     pub scopes: Vec<String>,
+    /// Settings/provider/binding configuration versions captured for this flow.
+    pub settings_config_version: i64,
+    pub provider_config_version: i64,
+    pub binding_config_version: i64,
 }
 
 /// Browser redirect URL and PKCE verifier produced by the standard OIDC
@@ -49,6 +53,9 @@ pub struct ConsoleBindingMetadata {
 pub struct ConsoleLoginStart {
     pub redirect_url: String,
     pub pkce_verifier: String,
+    pub settings_config_version: i64,
+    pub provider_config_version: i64,
+    pub binding_config_version: i64,
 }
 
 /// Verified claims returned by the Auth Center token endpoint after the
@@ -165,6 +172,9 @@ async fn load_enabled_console_binding<C: ConnectionTrait>(
         issuer,
         client_id,
         scopes,
+        settings_config_version: settings.config_version,
+        provider_config_version: provider.config_version,
+        binding_config_version: binding.config_version,
     };
     Ok(Some(LoadedConsoleBinding {
         binding,
@@ -313,6 +323,9 @@ pub async fn start_console_login<C: ConnectionTrait>(
     Ok(Some(ConsoleLoginStart {
         redirect_url: authorization.url,
         pkce_verifier: authorization.pkce_verifier,
+        settings_config_version: loaded.metadata.settings_config_version,
+        provider_config_version: loaded.metadata.provider_config_version,
+        binding_config_version: loaded.metadata.binding_config_version,
     }))
 }
 

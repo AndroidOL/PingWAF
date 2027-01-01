@@ -5925,21 +5925,31 @@ expired entries pruned), encrypt the PKCE verifier at rest with
 are deleted after consumption/expiry), and keep the post-login path
 server-side: the callback redirect does not trust a `next` parameter, and the
 `exchange` response returns the verified `redirect_after` alongside the normal
-token pair for Auth Center codes. Each Auth Center Console code records the
-linked identity and the user's `token_version` at callback time. The exchange
-takes the shared Console OIDC policy advisory lock and revalidates, before
-issuing tokens, that the feature is still enabled, the Console OIDC policy and
-Auth Center platform/settings/provider/binding are still enabled and locally
-valid (including config and secret decryption), the identity mapping still
-exists for the same user/binding/issuer, the user is still enabled with a valid
-role, and `token_version` is unchanged. Failed validation still consumes the
-one-time code; switching the feature flag off consumes any already-issued Auth
-Center code while legacy Console OIDC codes keep working. Console role-mapping
+token pair for Auth Center codes. Each Auth Center Console state records the
+Auth Center settings, provider and binding `config_version` values captured at
+login/link start; the callback rejects and consumes a state when any of them no
+longer matches. Each Auth Center Console code records the linked identity, the
+user's `token_version`, and the settings/provider/binding `config_version`
+values current after token exchange (re-checked under the shared policy lock
+before creation), and the exchange rejects a code when any recorded version no
+longer matches, even after a disable/re-enable cycle. The exchange takes the
+shared Console OIDC policy advisory lock and revalidates, before issuing
+tokens, that the feature is still enabled, the Console OIDC policy and Auth
+Center platform/settings/provider/binding are still enabled and locally valid
+(including config and secret decryption), the configuration versions still
+match, the identity mapping still exists for the same user/binding/issuer, the
+user is still enabled with a valid role, and `token_version` is unchanged.
+Failed validation still consumes the one-time code; switching the feature flag
+off consumes any already-issued Auth Center code while legacy Console OIDC
+codes keep working. Console role-mapping
 writes and OIDC role recomputation use the same shared lock so a login cannot
 apply a pre-update role after sessions were revoked. Linking an Auth Center
 identity requires callback-time revalidation of the initiating administrator
-(still exists, enabled, admin, unchanged token_version), the target user and the
-binding; links/unlinks emit structured audit events without secrets.
+(still exists, enabled, admin, unchanged token_version), the target user, the
+binding, the captured settings/provider/binding configuration versions, and
+that the verified ID token issuer equals the current Auth Center issuer;
+issuer or configuration changes reject the link without creating an identity
+mapping. Links/unlinks emit structured audit events without secrets.
 
 ### GET /console-auth/policy
 
